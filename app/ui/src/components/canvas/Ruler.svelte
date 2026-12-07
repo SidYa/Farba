@@ -28,6 +28,21 @@
       .map((v) => Math.round(v * 255))
       .join(",")})`;
 
+  /** Theme colours, read again after a theme or accent change (getComputedStyle is too
+   *  slow to call on every pointer move). */
+  let colors: Record<"bg" | "border" | "tick" | "label" | "accent", string> | undefined;
+  let queued = false;
+
+  /** Draws on the next frame, once however many changes come before it. */
+  function requestDraw() {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      draw();
+    });
+  }
+
   /** Image pixels between labelled ticks: at least ~60 screen pixels apart. */
   function step(zoom: number): number {
     const min = (60 * devicePixelRatio) / zoom;
@@ -38,12 +53,19 @@
     const doc = documents.active;
     const ctx = el?.getContext("2d");
     if (!ctx) return;
+    colors ??= {
+      bg: rgb("--bg-header"),
+      border: rgb("--border"),
+      tick: rgb("--fg-faint"),
+      label: rgb("--fg-dim"),
+      accent: rgb("--accent"),
+    };
     const dpr = devicePixelRatio;
     const { w, h } = size;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = rgb("--bg-header");
+    ctx.fillStyle = colors.bg;
     ctx.fillRect(0, 0, w, h);
-    ctx.fillStyle = rgb("--border");
+    ctx.fillStyle = colors.border;
     if (horizontal) ctx.fillRect(0, h - dpr, w, dpr);
     else ctx.fillRect(w - dpr, 0, dpr, h);
     if (!doc) return;
@@ -55,7 +77,7 @@
     const minor = major / (major % 5 === 0 || major === 1 ? 5 : 2);
     const first = Math.floor(-origin / v.zoom / minor) * minor;
     const last = (length - origin) / v.zoom;
-    ctx.strokeStyle = rgb("--fg-faint");
+    ctx.strokeStyle = colors.tick;
     ctx.lineWidth = dpr;
     ctx.beginPath();
     for (let i = first; i <= last; i += minor) {
@@ -71,7 +93,7 @@
       }
     }
     ctx.stroke();
-    ctx.fillStyle = rgb("--fg-dim");
+    ctx.fillStyle = colors.label;
     ctx.font = `${9 * dpr}px system-ui, sans-serif`;
     ctx.textBaseline = "top";
     for (let i = Math.floor(first / major) * major; i <= last; i += major) {
@@ -90,7 +112,7 @@
     const p = horizontal ? pointer.x : pointer.y;
     if (p !== undefined) {
       const at = Math.round(origin + (p + 0.5) * v.zoom);
-      ctx.fillStyle = rgb("--accent");
+      ctx.fillStyle = colors.accent;
       if (horizontal) ctx.fillRect(at, 0, dpr, h);
       else ctx.fillRect(0, at, w, dpr);
     }
@@ -100,10 +122,18 @@
     void documents.active?.view;
     void pointer.x;
     void pointer.y;
+    void size;
+    requestDraw();
+  });
+
+  // Theme or accent change: the colours are read again on the next frame (after App's
+  // effects applied them).
+  $effect(() => {
     void theme.effective;
     void prefs.accent;
-    void size;
-    requestAnimationFrame(draw);
+    void prefs.customAccent;
+    colors = undefined;
+    requestDraw();
   });
 
   $effect(() => {

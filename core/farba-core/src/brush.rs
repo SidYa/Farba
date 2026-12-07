@@ -229,6 +229,10 @@ impl Stroke {
         x: f32,
         y: f32,
     ) {
+        // A NaN point would clamp the dab box to the whole surface and paint all of it.
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         let Some((lx, ly)) = self.last else {
             self.dab(surface, dirty, clip, x, y);
             self.last = Some((x, y));

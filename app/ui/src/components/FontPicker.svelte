@@ -52,7 +52,7 @@
   }
 
   /** CSS font-family value for a family name. */
-  const face = (f: string) => `"${f.replace(/"/g, "")}", var(--font-ui, sans-serif)`;
+  const face = (f: string) => `"${f.replace(/"/g, "")}", var(--font)`;
 
   async function toggle() {
     if (open) {
@@ -210,7 +210,7 @@
   .arrow {
     flex: none;
     color: var(--fg-dim);
-    font-family: var(--font-ui, sans-serif);
+    font-family: var(--font);
     font-size: 10px;
   }
   .popup {

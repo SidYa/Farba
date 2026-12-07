@@ -28,7 +28,8 @@ pub fn decode(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         Image::Gray8(i) => (i.width(), i.height()),
         Image::Gray16(i) => (i.width(), i.height()),
     };
-    if w == 0 || h == 0 || w > MAX_SIDE as usize || h > MAX_SIDE as usize {
+    if w > MAX_SIDE as usize || h > MAX_SIDE as usize || !crate::stack::size_ok(w as u32, h as u32)
+    {
         return Err(format!("Unsupported image size {w} x {h}"));
     }
     let mut out = Vec::with_capacity(w * h * 4);

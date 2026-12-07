@@ -20,11 +20,6 @@ mod shared;
 #[path = "shared_ipc.rs"]
 mod shared;
 
-#[tauri::command]
-fn core_version() -> &'static str {
-    farba_core::VERSION
-}
-
 /// Runs blocking work (decoding, encoding, shared-buffer calls that wait for the UI thread)
 /// off the async runtime.
 async fn blocking<R: Send + 'static>(
@@ -86,6 +81,9 @@ async fn open_image(
         // An installed add-on that opens this format comes first (the HEIC add-on reads
         // rotation and alpha, which the Windows codec does not).
         let decoded = match addons::open_file(file).transpose()? {
+            Some((w, h, _)) if !farba_io::stack::size_ok(w, h) => {
+                return Err(format!("Unsupported image size {w} x {h}"));
+            }
             Some((w, h, rgba)) => farba_io::raster::Decoded::from_rgba(w, h, rgba),
             None => farba_io::raster::open_sized(file, size)?,
         };
@@ -120,6 +118,12 @@ async fn lend_buffer(window: tauri::WebviewWindow, id: u32, len: usize) -> Resul
         )
     })
     .await
+}
+
+/// Frees a shared buffer the page will not use after all (see `ipc/shared.ts`).
+#[tauri::command]
+async fn release_buffer(window: tauri::WebviewWindow, id: u32) -> Result<(), String> {
+    blocking(move || shared::release(&window, id)).await
 }
 
 /// Saves straight RGBA8 pixels from a lent buffer as PNG / JPEG / WebP.
@@ -314,12 +318,20 @@ fn mark(stage: &str) {
         .and_then(|mut f| f.write_all(line.as_bytes()));
 }
 
-/// Files passed on the command line (`farba.exe a.png b.jpg`), opened at startup.
+/// Files passed on the command line (`farba.exe a.png b.jpg`), opened at startup. Through
+/// `args_os` (`args` panics on an argument that is not valid Unicode); relative paths are
+/// made absolute, as the single-instance handler does (the page keeps them, e.g. to reopen
+/// the last tabs).
 #[tauri::command]
 fn startup_files() -> Vec<String> {
-    std::env::args()
+    std::env::args_os()
         .skip(1)
-        .filter(|a| std::path::Path::new(a).is_file())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .filter_map(|p| {
+            let p = std::path::absolute(&p).unwrap_or(p);
+            p.into_os_string().into_string().ok()
+        })
         .collect()
 }
 
@@ -349,8 +361,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             mark("setup");
-            // The window starts hidden and the page shows it after its first frame (no white
-            // flash). Safety net in case the page fails to load.
             // Load the system fonts in the background so the first text renders at once.
             std::thread::spawn(|| drop(text_engine().lock()));
             // PDF import outside Windows: libpdfium.so ships among the resources.
@@ -360,17 +370,22 @@ pub fn run() {
             }
             addons::init(app.handle());
             mark("addons");
+            // The window starts hidden and the page shows it after its first frame (no white
+            // flash). Safety net in case the page fails to load; a window the page already
+            // showed is left alone (`show` would activate it again and take the focus).
             let window = app.get_webview_window("main").expect("main window");
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(3));
-                let _ = window.show();
+                if !window.is_visible().unwrap_or(false) {
+                    let _ = window.show();
+                }
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            core_version,
             open_image,
             lend_buffer,
+            release_buffer,
             save_image,
             save_layered,
             pdf::pdf_open,
@@ -390,7 +405,6 @@ pub fn run() {
             addons::addon_run,
             addons::addon_cancel,
             addons::addon_open_folder,
-            addons::addon_formats,
             ops::op_filter_source,
             ops::op_filter,
             ops::op_filter_end,

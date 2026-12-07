@@ -58,6 +58,9 @@ pub extern "C" fn farba_addon_api() -> u32 {
 /// `dir` must point to `len` bytes of UTF-8.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn farba_addon_init(dir: *const u8, len: usize) -> i32 {
+    if dir.is_null() {
+        return 1;
+    }
     let bytes = unsafe { std::slice::from_raw_parts(dir, len) };
     let Ok(dir) = std::str::from_utf8(bytes) else {
         return 1;
@@ -105,7 +108,11 @@ pub unsafe extern "C" fn farba_addon_call(
     out_json: *mut FarbaBuf,
     out_data: *mut FarbaBuf,
 ) -> i32 {
-    let req = unsafe { std::slice::from_raw_parts(req, req_len) };
+    let req: &[u8] = if req.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(req, req_len) }
+    };
     let input: &[u8] = if input.is_null() || input_len == 0 {
         &[]
     } else {
@@ -154,7 +161,10 @@ fn call(req: &[u8], input: &[u8], report: &dyn Fn(&str, f64)) -> Result<(String,
         Some("run") => {
             let w = r["width"].as_u64().unwrap_or(0) as usize;
             let h = r["height"].as_u64().unwrap_or(0) as usize;
-            if w == 0 || h == 0 || input.len() != w * h * 4 {
+            if w == 0
+                || h == 0
+                || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(input.len())
+            {
                 return Err("The pixels do not match the size".into());
             }
             run(input, w, h, &model_id, gpu, report)

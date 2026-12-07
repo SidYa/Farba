@@ -5,6 +5,7 @@
 // the Ukrainian or any other keyboard layout. Notation follows GIMP: "Ctrl+Shift+S", "2",
 // "Shift+KP_5", "[".
 import { dialogs } from "./dialogs.svelte";
+import { notify } from "./notify.svelte";
 
 export interface Action {
   id: string;
@@ -47,7 +48,11 @@ export function isEnabled(id: string): boolean {
 
 export function runAction(id: string) {
   const a = getAction(id);
-  if (a.enabled?.() ?? true) void a.run();
+  if (!(a.enabled?.() ?? true)) return;
+  // A failure of an async action is reported, not left as an unhandled rejection.
+  const r = a.run();
+  if (r instanceof Promise)
+    r.catch((e: unknown) => notify(e instanceof Error ? e.message : String(e), "error"));
 }
 
 /** "Ctrl+Shift+S" for display, or "" when the action has no shortcut. */

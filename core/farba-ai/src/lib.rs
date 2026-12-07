@@ -329,7 +329,9 @@ impl Ai {
             Err(e) => return Err(format!("The model failed: {e}")),
         };
         // BiRefNet outputs increasingly refined maps; the last one is the result.
-        let last = &outputs[outputs.len() - 1];
+        let Some(last) = outputs.len().checked_sub(1).map(|i| &outputs[i]) else {
+            return Err("The model returned no output.".into());
+        };
         let logits: Vec<f32> = match last.try_extract_tensor::<f32>() {
             Ok((_, v)) => v.to_vec(),
             Err(_) => {

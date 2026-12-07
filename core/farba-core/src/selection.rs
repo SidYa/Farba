@@ -581,7 +581,7 @@ pub fn feather(region: Region, radius: f32) -> Region {
         return region;
     }
     let sigma = radius / 3.33;
-    let boxes = box_sizes(sigma);
+    let boxes = crate::effects::box_sizes(sigma);
     let pad = boxes.iter().map(|b| b / 2).sum::<usize>() + 1;
     let (w, h) = (region.w as usize + 2 * pad, region.h as usize + 2 * pad);
     let mut buf = vec![0f32; w * h];
@@ -605,22 +605,6 @@ pub fn feather(region: Region, radius: f32) -> Region {
             .map(|&v| (v + 0.5).clamp(0.0, 255.0) as u8)
             .collect(),
     }
-}
-
-/// Odd box widths whose three passes approximate a Gaussian of `sigma`.
-fn box_sizes(sigma: f32) -> [usize; 3] {
-    let n = 3.0;
-    let ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
-    let mut wl = ideal.floor() as usize;
-    if wl.is_multiple_of(2) {
-        wl = wl.saturating_sub(1);
-    }
-    let wl = wl.max(1);
-    let wu = wl + 2;
-    let wlf = wl as f32;
-    let m = ((12.0 * sigma * sigma - n * wlf * wlf - 4.0 * n * wlf - 3.0 * n) / (-4.0 * wlf - 4.0))
-        .round() as i32;
-    std::array::from_fn(|i| if (i as i32) < m { wl } else { wu })
 }
 
 fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {

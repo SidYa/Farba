@@ -9,7 +9,7 @@
   // translucent and applies changed colours to the palette (adding them to recents), so you
   // can paint and come back. OK applies and closes; Cancel just closes; Reset restores the
   // colours it opened with. It can be moved by its title.
-  import { untrack } from "svelte";
+  import { onMount, untrack } from "svelte";
   import Icon from "../Icon.svelte";
   import ColorSlider from "./ColorSlider.svelte";
   import ColorSurface from "./ColorSurface.svelte";
@@ -100,10 +100,10 @@
     });
   });
 
-  $effect(() => {
-    // Centre on first show.
+  // Centre on first show (once: an effect reading `pos` re-measured on every move).
+  onMount(() => {
     const r = panel.getBoundingClientRect();
-    pos ??= {
+    pos = {
       x: Math.round((window.innerWidth - r.width) / 2),
       y: Math.round((window.innerHeight - r.height) / 2),
     };
@@ -156,9 +156,11 @@
     const up = () => {
       el.removeEventListener("pointermove", move);
       el.removeEventListener("pointerup", up);
+      el.removeEventListener("pointercancel", up);
     };
     el.addEventListener("pointermove", move);
     el.addEventListener("pointerup", up);
+    el.addEventListener("pointercancel", up);
   }
 
   function setMode(m: "wheel" | "square") {

@@ -120,6 +120,10 @@ pub fn save(
 }
 
 pub fn clipboard_set(rgba: Vec<u8>, width: u32, height: u32) -> Result<(), String> {
+    // arboard reads width x height pixels from the bytes (a short buffer would crash).
+    if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
+        return Err("pixel buffer size does not match the image size".into());
+    }
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     cb.set_image(arboard::ImageData {
         width: width as usize,
@@ -136,6 +140,9 @@ pub fn clipboard_get() -> Result<(u32, u32, Vec<u8>), String> {
         arboard::Error::ContentNotAvailable => "The clipboard does not contain an image".into(),
         e => e.to_string(),
     })?;
+    if img.width == 0 || img.height == 0 || img.bytes.len() != img.width * img.height * 4 {
+        return Err("The clipboard does not contain an image".into());
+    }
     Ok((img.width as u32, img.height as u32, img.bytes.into_owned()))
 }
 

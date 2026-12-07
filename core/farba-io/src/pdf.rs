@@ -86,8 +86,8 @@ fn prepare(stack: &Stack, i: usize, rgba: &[u8], vectorize: bool) -> Result<Draw
     let (w, h) = (l.width as i64, l.height as i64);
     // The part of the layer inside the image.
     let clip = [
-        (-l.x as i64).clamp(0, w),
-        (-l.y as i64).clamp(0, h),
+        (-(l.x as i64)).clamp(0, w),
+        (-(l.y as i64)).clamp(0, h),
         (stack.width as i64 - l.x as i64).clamp(0, w),
         (stack.height as i64 - l.y as i64).clamp(0, h),
     ];

@@ -21,6 +21,10 @@
      they show on any colour in both themes. */
   --color-marker-outer: #000000;
   --color-marker-inner: #ffffff;
+  /* Outline of a selected layer that reaches outside the image (GIMP's yellow dashes over
+     a black line), same in both themes. */
+  --layer-bounds: #ffe000;
+  --layer-bounds-back: #000000;
 }
 
 :root[data-theme="dark"] {

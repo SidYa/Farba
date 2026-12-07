@@ -5,6 +5,7 @@
   // third-party notices on top of this dialog.
   import { getVersion } from "@tauri-apps/api/app";
   import { invoke } from "@tauri-apps/api/core";
+  import { notifyFailure } from "../../lib/notify.svelte";
   import Dialog from "./Dialog.svelte";
   import Icon from "../Icon.svelte";
   import LicensesDialog from "./LicensesDialog.svelte";
@@ -30,7 +31,7 @@
   <div class="donate">The author will be grateful for any donation.</div>
   {#snippet buttons()}
     <!-- PayPal on the left of the button row, Licenses and Close on the right (owner request). -->
-    <button type="button" class="paypal" onclick={() => void invoke("open_donate")}>
+    <button type="button" class="paypal" onclick={() => notifyFailure(invoke("open_donate"))}>
       <Icon name="favorite" size={16} />
       PayPal
     </button>

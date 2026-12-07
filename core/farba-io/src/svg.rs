@@ -8,8 +8,6 @@ use std::sync::{Arc, OnceLock};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{self, fontdb};
 
-use crate::stack::MAX_SIDE;
-
 fn fonts() -> Arc<fontdb::Database> {
     static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
     FONTS
@@ -46,7 +44,7 @@ pub fn default_size(path: &Path) -> Result<(u32, u32), String> {
 
 /// Renders the SVG stretched to `width` x `height` as straight RGBA8.
 pub fn render(path: &Path, width: u32, height: u32) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+    if !crate::stack::size_ok(width, height) {
         return Err(format!("Unsupported image size {width} x {height}"));
     }
     let tree = parse(path)?;

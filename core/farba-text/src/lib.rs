@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 /// Default line height as a multiple of the font size (before GIMP's extra line spacing).
 const LINE_HEIGHT: f32 = 1.2;
 
+/// Largest side of a rendered layer (as Farba's other layers).
+const MAX_SIDE: u32 = 32768;
+
 /// Style of a fragment; `None` = the layer's value.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -351,8 +354,11 @@ impl TextEngine {
             });
             text_h = metrics.line_height;
         }
-        let width = box_w.unwrap_or(text_w + spec.indent).ceil().max(1.0) as u32;
-        let height = box_h.unwrap_or(text_h).ceil().max(1.0) as u32;
+        // At most Farba's largest layer side (a huge box or size from a file must not
+        // overflow the buffer size).
+        let side = |v: f32| v.ceil().max(1.0).min(MAX_SIDE as f32) as u32;
+        let width = side(box_w.unwrap_or(text_w + spec.indent));
+        let height = side(box_h.unwrap_or(text_h));
         let mut rgba = vec![0u8; width as usize * height as usize * 4];
 
         // Draw: glyphs (shifted by their fragment's baseline), then decorations.

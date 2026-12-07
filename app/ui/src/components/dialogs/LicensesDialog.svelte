@@ -3,6 +3,7 @@
   // (`pnpm licenses`) into ui/public/licenses.json. A searchable list grouped by kind; a row
   // expands to the project's address and licence text (same as in Hyper, owner request).
   import { invoke } from "@tauri-apps/api/core";
+  import { notifyFailure } from "../../lib/notify.svelte";
   import Dialog from "./Dialog.svelte";
   import type { DialogProps } from "../../lib/dialogs.svelte";
 
@@ -107,7 +108,7 @@
                   <button
                     type="button"
                     class="link"
-                    onclick={() => void invoke("open_url", { url: p.repository })}
+                    onclick={() => notifyFailure(invoke("open_url", { url: p.repository }))}
                     >{p.repository}</button
                   >
                   {#each p.texts as id (id)}

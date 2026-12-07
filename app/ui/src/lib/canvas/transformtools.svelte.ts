@@ -5,7 +5,7 @@
 // (perspective-correct). Dragging changes the tool's parameters; Enter or a double click
 // applies (one undo step, rendered in the core from the original pixels), Escape cancels.
 // Switching to another tool or image applies too. Flip applies at once on a click.
-import { errorText, type Doc } from "../documents.svelte";
+import { errorText, onDocumentClosed, type Doc } from "../documents.svelte";
 import { transformCommit, whileBusy } from "../native";
 import { notify } from "../notify.svelte";
 import { tools } from "../tools.svelte";
@@ -126,7 +126,11 @@ class TransformTools {
   /** Starts (or continues) a session; also used by the Rotate / Zoom Layer dialog. */
   start(doc: Doc, tool: string): Session | undefined {
     if (this.applying) return undefined;
-    if (this.session && (this.session.doc !== doc || this.session.tool !== tool)) this.apply();
+    if (this.session && (this.session.doc !== doc || this.session.tool !== tool)) {
+      // Applying the other session takes a moment: the next press starts this one.
+      this.apply();
+      return undefined;
+    }
     if (this.session) return this.session;
     let r: Int32Array;
     try {
@@ -177,8 +181,12 @@ class TransformTools {
           s.doc.run((c) => c.transform_commit(Float64Array.from(m), interp, label));
       } catch (e) {
         notify(errorText(e), "error");
-        s.doc.core.transform_cancel();
-        s.doc.sync();
+        try {
+          s.doc.core.transform_cancel();
+          s.doc.sync();
+        } catch {
+          // The image was closed meanwhile.
+        }
       } finally {
         this.applying = false;
         if (this.session === s) this.forget();
@@ -509,3 +517,8 @@ function line(ctx: CanvasRenderingContext2D) {
 }
 
 export const transformTools = new TransformTools();
+
+// A closed image's session is dropped (its WASM document is freed: nothing to apply).
+onDocumentClosed((doc) => {
+  if (transformTools.session?.doc === doc) transformTools.forget();
+});

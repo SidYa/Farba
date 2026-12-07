@@ -5,7 +5,7 @@
 //   pixels if it has one; then the selection (one byte per image pixel) if `selection`.
 import type { Doc } from "./documents.svelte";
 import { sendShared } from "./ipc/shared";
-import { Doc as CoreDoc, DocBuilder, wasmBytes } from "./wasm/core";
+import { copyOut, Doc as CoreDoc, DocBuilder } from "./wasm/core";
 
 export interface StackSource {
   width: number;
@@ -91,7 +91,9 @@ export async function sendStack(
   const core = doc.core;
   core.settle();
   doc.sync();
-  const layers: StackLayer[] = doc.layers.map((l) => {
+  // The layers as described in `stack` (the buffer is filled after an await).
+  const docLayers = doc.layers;
+  const layers: StackLayer[] = docLayers.map((l) => {
     const extra = core.layer_extra(l.id) as {
       text?: string;
       nameFromText: boolean;
@@ -117,7 +119,7 @@ export async function sendStack(
     height: doc.height,
     active: Math.max(
       0,
-      doc.layers.findIndex((l) => l.id === doc.active),
+      docLayers.findIndex((l) => l.id === doc.active),
     ),
     layers,
     selection: full && !!doc.selection,
@@ -130,14 +132,10 @@ export async function sendStack(
   const fill = (dst: Uint8Array) => {
     let off = 0;
     const copy = (ptr: number, n: number) => {
-      try {
-        dst.set(wasmBytes(ptr, n), off);
-        off += n;
-      } finally {
-        core.free_pixels();
-      }
+      copyOut(core, ptr, n, dst, off);
+      off += n;
     };
-    for (const [i, l] of doc.layers.entries()) {
+    for (const [i, l] of docLayers.entries()) {
       copy(core.layer_pixels(l.id), l.width * l.height * 4);
       const s = layers[i]!.source;
       if (s) copy(core.source_pixels(l.id), s.width * s.height * 4);

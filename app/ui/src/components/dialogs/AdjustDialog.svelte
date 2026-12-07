@@ -75,6 +75,8 @@
     void JSON.stringify(values);
     void preview;
     show();
+    // No preview after the dialog is gone.
+    return () => clearTimeout(timer);
   });
 
   function failed(e: unknown) {

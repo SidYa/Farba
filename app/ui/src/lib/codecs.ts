@@ -6,6 +6,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { choose } from "./dialogs.svelte";
 import { baseName, errorText } from "./documents.svelte";
+import { notifyFailure } from "./notify.svelte";
 
 /** Camera RAW file extensions (must match farba-io `wic::RAW_EXTENSIONS`). */
 export const RAW_EXTENSIONS = [
@@ -79,6 +80,6 @@ export async function offerCodec(path: string, e: unknown, saving = false): Prom
           { label: "Open Microsoft Store", value: STORE.raw, primary: true },
         ],
   });
-  if (r && r.value !== "close") void invoke("open_store", { product: r.value });
+  if (r && r.value !== "close") notifyFailure(invoke("open_store", { product: r.value }));
   return true;
 }

@@ -1,6 +1,5 @@
 // All application actions with GIMP's default shortcuts (plus the owner's custom ones, see
-// CLAUDE.md). Actions that are not implemented yet stay visible but disabled, so menus show
-// the final structure.
+// CLAUDE.md).
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import AboutDialog from "../components/dialogs/AboutDialog.svelte";
 import AddonsManagerDialog from "../components/dialogs/AddonsManagerDialog.svelte";

@@ -80,9 +80,19 @@ async function invokeCopied<H>(
 ): Promise<SharedResult<H>> {
   const id = nextId++;
   await invoke(cmd, { ...args, id });
-  const header = JSON.parse(await invoke<string>("shared_header", { id })) as H;
-  const buffer = await invoke<ArrayBuffer>("shared_data", { id });
-  return { id, header, buffer, release: () => {} };
+  try {
+    const header = JSON.parse(await invoke<string>("shared_header", { id })) as H;
+    const buffer = await invoke<ArrayBuffer>("shared_data", { id });
+    return { id, header, buffer, release: () => {} };
+  } catch (err) {
+    discard(id);
+    throw err;
+  }
+}
+
+/** Frees a buffer the backend still holds for `id` and that will not be used. */
+function discard(id: number) {
+  invoke("release_buffer", { id }).catch(() => {});
 }
 
 /** Puts `len` bytes written by `fill` into the backend; returns the id to read them by. */
@@ -97,6 +107,9 @@ async function upload(len: number, fill: (dst: Uint8Array) => void): Promise<num
   const { id, buffer, release } = await invokeShared<unknown>("lend_buffer", { len });
   try {
     fill(new Uint8Array(buffer));
+  } catch (err) {
+    discard(id);
+    throw err;
   } finally {
     release();
   }
@@ -114,7 +127,13 @@ export async function sendShared<R>(
   args: Record<string, unknown>,
 ): Promise<R> {
   const id = await upload(len, fill);
-  return invoke<R>(cmd, { ...args, bufferId: id });
+  try {
+    return await invoke<R>(cmd, { ...args, bufferId: id });
+  } catch (err) {
+    // The command may have failed before it took the buffer.
+    discard(id);
+    throw err;
+  }
 }
 
 /**
@@ -128,5 +147,10 @@ export async function exchangeShared<H>(
   args: Record<string, unknown>,
 ): Promise<SharedResult<H>> {
   const id = await upload(len, fill);
-  return invokeShared<H>(cmd, { ...args, bufferId: id });
+  try {
+    return await invokeShared<H>(cmd, { ...args, bufferId: id });
+  } catch (err) {
+    discard(id);
+    throw err;
+  }
 }

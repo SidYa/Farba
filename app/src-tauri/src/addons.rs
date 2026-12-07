@@ -141,7 +141,12 @@ unsafe impl Send for Loaded {}
 unsafe impl Sync for Loaded {}
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
+/// The loaded add-ons. Held only briefly, so `addon_cancel` (on the UI thread) never waits
+/// for a DLL being loaded.
 static LOADED: Mutex<Option<HashMap<String, Arc<Loaded>>>> = Mutex::new(None);
+/// Held while an add-on is loaded, installed or uninstalled: a DLL is never loaded (and
+/// initialised) twice, nor from a folder that is being replaced.
+static CHANGING: Mutex<()> = Mutex::new(());
 /// Pixels sent by the page for the next run: (width, height, straight RGBA8).
 static PIXELS: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
 
@@ -208,17 +213,21 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn is_loaded(id: &str) -> bool {
-    LOADED
-        .lock()
-        .ok()
-        .and_then(|m| m.as_ref().map(|m| m.contains_key(id)))
-        .unwrap_or(false)
+fn loaded(id: &str) -> Option<Arc<Loaded>> {
+    LOADED.lock().ok()?.as_ref()?.get(id).cloned()
 }
 
-/// Installed add-ons.
+fn is_loaded(id: &str) -> bool {
+    loaded(id).is_some()
+}
+
+/// Installed add-ons. Off the UI thread: it reads every manifest.
 #[tauri::command]
-pub fn addons_list() -> Result<Vec<Installed>, String> {
+pub async fn addons_list() -> Result<Vec<Installed>, String> {
+    blocking(list).await
+}
+
+fn list() -> Result<Vec<Installed>, String> {
     let dir = addons_dir()?;
     let Ok(entries) = fs::read_dir(&dir) else {
         return Ok(Vec::new());
@@ -260,72 +269,70 @@ pub async fn addon_install(path: String) -> Result<InstallResult, String> {
 }
 
 fn install(path: &str) -> Result<InstallResult, String> {
-    {
-        let file = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-        let mut zip =
-            zip::ZipArchive::new(file).map_err(|_| "This is not a Farba add-on package")?;
-        let manifest: Manifest = {
-            // At the top level (tolerating a "./" prefix).
-            let n = zip.len();
-            let index = (0..n)
-                .find(|&i| {
-                    zip.by_index(i).is_ok_and(|f| {
-                        f.name()
-                            .is_ok_and(|n| n.trim_start_matches("./") == "addon.json")
-                    })
+    let file = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|_| "This is not a Farba add-on package")?;
+    let manifest: Manifest = {
+        // At the top level (tolerating a "./" prefix).
+        let n = zip.len();
+        let index = (0..n)
+            .find(|&i| {
+                zip.by_index(i).is_ok_and(|f| {
+                    f.name()
+                        .is_ok_and(|n| n.trim_start_matches("./") == "addon.json")
                 })
-                .ok_or("The package has no addon.json")?;
-            let mut f = zip.by_index(index).map_err(|e| e.to_string())?;
-            let mut s = String::new();
-            f.read_to_string(&mut s).map_err(|e| e.to_string())?;
-            serde_json::from_str(&s).map_err(|e| format!("addon.json: {e}"))?
-        };
-        if !valid_id(&manifest.id) {
-            return Err("The add-on id is invalid".into());
-        }
-        // A package without a library for this system (only the Windows DLL) would
-        // install fine here but never load.
-        #[cfg(not(windows))]
-        if manifest.native().0.to_lowercase().ends_with(".dll") {
-            return Err(format!(
-                "This {} package has no {} version",
-                manifest.name,
-                std::env::consts::OS
-            ));
-        }
-        let dir = addons_dir()?;
-        let restart = is_loaded(&manifest.id);
-        let target = dir.join(if restart {
-            format!("{}.new", manifest.id)
-        } else {
-            manifest.id.clone()
-        });
-        let _ = fs::remove_dir_all(&target);
-        fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-        // Only plain files at the top level (no paths out of the folder).
-        for i in 0..zip.len() {
-            let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
-            if f.is_dir() {
-                continue;
-            }
-            let Some(name) = f
-                .enclosed_name()
-                .and_then(|p| p.file_name().map(|n| n.to_owned()))
-            else {
-                continue;
-            };
-            let mut out = fs::File::create(target.join(name)).map_err(|e| e.to_string())?;
-            std::io::copy(&mut f, &mut out).map_err(|e| e.to_string())?;
-        }
-        let library = manifest.native().0;
-        if !target.join(library).is_file() {
-            let _ = fs::remove_dir_all(&target);
-            return Err(format!("The package has no {library}"));
-        }
-        // A reinstall cancels a pending removal.
-        let _ = fs::remove_file(dir.join(format!("{}.remove", manifest.id)));
-        Ok(InstallResult { manifest, restart })
+            })
+            .ok_or("The package has no addon.json")?;
+        let mut f = zip.by_index(index).map_err(|e| e.to_string())?;
+        let mut s = String::new();
+        f.read_to_string(&mut s).map_err(|e| e.to_string())?;
+        serde_json::from_str(&s).map_err(|e| format!("addon.json: {e}"))?
+    };
+    if !valid_id(&manifest.id) {
+        return Err("The add-on id is invalid".into());
     }
+    // A package without a library for this system (only the Windows DLL) would
+    // install fine here but never load.
+    #[cfg(not(windows))]
+    if manifest.native().0.to_lowercase().ends_with(".dll") {
+        return Err(format!(
+            "This {} package has no {} version",
+            manifest.name,
+            std::env::consts::OS
+        ));
+    }
+    let dir = addons_dir()?;
+    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    let restart = is_loaded(&manifest.id);
+    let target = dir.join(if restart {
+        format!("{}.new", manifest.id)
+    } else {
+        manifest.id.clone()
+    });
+    let _ = fs::remove_dir_all(&target);
+    fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    // Only plain files at the top level (no paths out of the folder).
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
+        if f.is_dir() {
+            continue;
+        }
+        let Some(name) = f
+            .enclosed_name()
+            .and_then(|p| p.file_name().map(|n| n.to_owned()))
+        else {
+            continue;
+        };
+        let mut out = fs::File::create(target.join(name)).map_err(|e| e.to_string())?;
+        std::io::copy(&mut f, &mut out).map_err(|e| e.to_string())?;
+    }
+    let library = manifest.native().0;
+    if !target.join(library).is_file() {
+        let _ = fs::remove_dir_all(&target);
+        return Err(format!("The package has no {library}"));
+    }
+    // A reinstall cancels a pending removal.
+    let _ = fs::remove_file(dir.join(format!("{}.remove", manifest.id)));
+    Ok(InstallResult { manifest, restart })
 }
 
 /// Removes an add-on and its data. Returns true when a restart finishes it (in use).
@@ -336,6 +343,7 @@ pub async fn addon_uninstall(id: String) -> Result<bool, String> {
             return Err("The add-on id is invalid".into());
         }
         let dir = addons_dir()?;
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
         if is_loaded(&id) {
             fs::write(dir.join(format!("{id}.remove")), b"").map_err(|e| e.to_string())?;
             let _ = fs::remove_dir_all(dir.join(format!("{id}.new")));
@@ -351,10 +359,13 @@ pub async fn addon_uninstall(id: String) -> Result<bool, String> {
 
 /// The loaded add-on, loading it (and initialising it) on first use.
 fn load(id: &str) -> Result<Arc<Loaded>, String> {
-    let mut map = LOADED.lock().map_err(|e| e.to_string())?;
-    let map = map.get_or_insert_with(HashMap::new);
-    if let Some(l) = map.get(id) {
-        return Ok(l.clone());
+    if let Some(l) = loaded(id) {
+        return Ok(l);
+    }
+    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    // Another thread may have loaded it meanwhile.
+    if let Some(l) = loaded(id) {
+        return Ok(l);
     }
     if !valid_id(id) {
         return Err("The add-on id is invalid".into());
@@ -372,11 +383,11 @@ fn load(id: &str) -> Result<Arc<Loaded>, String> {
         let api: libloading::Symbol<unsafe extern "C" fn() -> u32> = lib
             .get(b"farba_addon_api")
             .map_err(|_| "This is not a Farba add-on (no farba_addon_api)")?;
-        if api() != API {
+        let version = api();
+        if version != API {
             return Err(format!(
-                "{} needs a different version of Farba (add-on interface {}, Farba {API})",
-                manifest.name,
-                api()
+                "{} needs a different version of Farba (add-on interface {version}, Farba {API})",
+                manifest.name
             ));
         }
         let init: libloading::Symbol<unsafe extern "C" fn(*const u8, usize) -> i32> =
@@ -391,7 +402,11 @@ fn load(id: &str) -> Result<Arc<Loaded>, String> {
             lib,
             _preloads: preloads,
         });
-        map.insert(id.to_string(), loaded.clone());
+        LOADED
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get_or_insert_with(HashMap::new)
+            .insert(id.to_string(), loaded.clone());
         Ok(loaded)
     }
 }
@@ -479,7 +494,7 @@ pub type Decoded = (u32, u32, Vec<u8>);
 /// `None` when no add-on handles it.
 pub fn open_file(path: &Path) -> Option<Result<Decoded, String>> {
     let ext = path.extension()?.to_string_lossy().to_lowercase();
-    let addon = addons_list().ok()?.into_iter().find(|a| {
+    let addon = list().ok()?.into_iter().find(|a| {
         a.pending != Some("remove")
             && a.manifest
                 .formats
@@ -497,19 +512,6 @@ pub fn open_file(path: &Path) -> Option<Result<Decoded, String>> {
             Ok((w, h, data))
         }),
     )
-}
-
-/// File extensions that installed add-ons open (for the Open dialog).
-#[tauri::command]
-pub fn addon_formats() -> Vec<FileFormat> {
-    addons_list()
-        .map(|l| {
-            l.into_iter()
-                .filter(|a| a.pending != Some("remove"))
-                .flat_map(|a| a.manifest.formats)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// A small JSON call (settings, settings actions).
@@ -572,12 +574,7 @@ pub async fn addon_run(
 /// Stops the add-on's run in progress.
 #[tauri::command]
 pub fn addon_cancel(id: String) -> Result<(), String> {
-    let Some(loaded) = LOADED
-        .lock()
-        .map_err(|e| e.to_string())?
-        .as_ref()
-        .and_then(|m| m.get(&id).cloned())
-    else {
+    let Some(loaded) = loaded(&id) else {
         return Ok(());
     };
     unsafe {
@@ -661,7 +658,7 @@ mod tests {
         let r = install(pkg.to_str().unwrap()).unwrap();
         assert_eq!(r.manifest.id, "ai-background-removal");
         assert!(!r.restart);
-        assert_eq!(addons_list().unwrap().len(), 1);
+        assert_eq!(list().unwrap().len(), 1);
         let (reply, _) = call(
             "ai-background-removal",
             &serde_json::json!({ "method": "settings", "values": {} }),
@@ -689,8 +686,10 @@ mod tests {
         }
         assert_eq!(install(pkg.to_str().unwrap()).unwrap().manifest.id, "heic");
         assert!(
-            addon_formats()
+            list()
+                .unwrap()
                 .iter()
+                .flat_map(|a| &a.manifest.formats)
                 .any(|f| f.extensions.contains(&"heic".into()))
         );
         let heic = tmp.join("t.heic");

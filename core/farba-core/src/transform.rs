@@ -38,7 +38,8 @@ impl Interpolation {
         }
     }
 
-    fn weight(self, x: f64) -> f64 {
+    /// The filter kernel at distance `x` (source pixels at scale 1).
+    pub(crate) fn weight(self, x: f64) -> f64 {
         let x = x.abs();
         match self {
             Self::None => {

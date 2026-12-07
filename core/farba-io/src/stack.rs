@@ -18,6 +18,12 @@ pub const MAX_SIDE: u32 = 32768;
 /// Largest total of pixel data accepted from a file (WASM memory is 4 GB).
 pub const MAX_BYTES: usize = 2 << 30;
 
+/// True when a single `w` x `h` RGBA8 image fits the limits: no side 0 or above
+/// [`MAX_SIDE`], and at most [`MAX_BYTES`] of pixels (32768 x 32768 would need 4 GB).
+pub fn size_ok(w: u32, h: u32) -> bool {
+    w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && w as u64 * h as u64 * 4 <= MAX_BYTES as u64
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stack {

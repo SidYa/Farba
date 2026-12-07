@@ -72,6 +72,14 @@ pub fn take(_window: &WebviewWindow, id: u32) -> Result<Vec<u8>, String> {
         .ok_or_else(|| format!("no shared buffer with id {id}"))
 }
 
+/// Drops a buffer that will not be used (uploaded but not taken, or posted but not
+/// fetched). Unknown ids are ignored.
+pub fn release(_window: &WebviewWindow, id: u32) -> Result<(), String> {
+    INCOMING.lock().map_err(|e| e.to_string())?.remove(&id);
+    OUTGOING.lock().map_err(|e| e.to_string())?.remove(&id);
+    Ok(())
+}
+
 /// The JSON header of a posted buffer (fetched before its data).
 #[tauri::command]
 pub async fn shared_header(id: u32) -> Result<String, String> {

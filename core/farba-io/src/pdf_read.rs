@@ -13,8 +13,6 @@ use windows::UI::Color;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::{HRESULT, HSTRING};
 
-use crate::stack::MAX_SIDE;
-
 /// HRESULT_FROM_WIN32(ERROR_WRONG_PASSWORD): the document is encrypted and the password is
 /// missing or wrong.
 const WRONG_PASSWORD: HRESULT = HRESULT(0x8007_052B_u32 as i32);
@@ -86,7 +84,7 @@ impl PdfReader {
         white: bool,
     ) -> Result<Vec<u8>, String> {
         com();
-        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        if !crate::stack::size_ok(width, height) {
             return Err(format!("Unsupported page size {width} x {height}"));
         }
         let page = self.doc.GetPage(index).map_err(other)?;

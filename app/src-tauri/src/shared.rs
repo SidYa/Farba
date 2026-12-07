@@ -26,8 +26,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use windows::core::{HSTRING, Interface};
 
 thread_local! {
-    /// Buffers lent to the page, by id. Only touched on the UI thread.
-    static LENT: RefCell<HashMap<u32, ICoreWebView2SharedBuffer>> = RefCell::new(HashMap::new());
+    /// Buffers lent to the page and the length the page asked for, by id. Only touched on
+    /// the UI thread.
+    static LENT: RefCell<HashMap<u32, (ICoreWebView2SharedBuffer, usize)>> = RefCell::new(HashMap::new());
     /// Buffers being filled by [`post_filled`] before they are posted, by id.
     static OUTGOING: RefCell<HashMap<u32, ICoreWebView2SharedBuffer>> = RefCell::new(HashMap::new());
 }
@@ -54,7 +55,8 @@ fn create_and_post(
 ) -> windows::core::Result<ICoreWebView2SharedBuffer> {
     unsafe {
         let env: ICoreWebView2Environment12 = webview.environment().cast()?;
-        let buffer = env.CreateSharedBuffer(len as u64)?;
+        // WebView2 refuses empty buffers.
+        let buffer = env.CreateSharedBuffer(len.max(1) as u64)?;
         let mut ptr = std::ptr::null_mut();
         buffer.Buffer(&mut ptr)?;
         fill(std::slice::from_raw_parts_mut(ptr, len));
@@ -122,7 +124,7 @@ pub fn post_filled(
 pub fn lend(window: &WebviewWindow, id: u32, len: usize, json: String) -> Result<(), String> {
     on_ui(window, move |webview| {
         let buffer = create_and_post(&webview, len, |_| {}, &json)?;
-        LENT.with_borrow_mut(|lent| lent.insert(id, buffer));
+        LENT.with_borrow_mut(|lent| lent.insert(id, (buffer, len)));
         Ok(())
     })
 }
@@ -132,7 +134,7 @@ pub fn take(window: &WebviewWindow, id: u32) -> Result<Vec<u8>, String> {
     // Only the lookup runs on the UI thread; the copy runs here. The buffer stays in LENT
     // (so mapped) until it is closed afterwards.
     let (ptr, len) = on_ui(window, move |_| unsafe {
-        let Some(buffer) = LENT.with_borrow(|lent| lent.get(&id).cloned()) else {
+        let Some((buffer, wanted)) = LENT.with_borrow(|lent| lent.get(&id).cloned()) else {
             const E_INVALIDARG: windows::core::HRESULT =
                 windows::core::HRESULT(0x8007_0057_u32 as i32);
             return Err(windows::core::Error::new(
@@ -144,14 +146,20 @@ pub fn take(window: &WebviewWindow, id: u32) -> Result<Vec<u8>, String> {
         let mut len = 0u64;
         buffer.Buffer(&mut ptr)?;
         buffer.Size(&mut len)?;
-        Ok((ptr as usize, len as usize))
+        Ok((ptr as usize, (len as usize).min(wanted)))
     })?;
     let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }.to_vec();
+    release(window, id)?;
+    Ok(bytes)
+}
+
+/// Closes a buffer lent with [`lend`] that will not be taken (the page failed to fill it,
+/// or the command that should read it failed first). Unknown ids are ignored.
+pub fn release(window: &WebviewWindow, id: u32) -> Result<(), String> {
     on_ui(window, move |_| {
         match LENT.with_borrow_mut(|lent| lent.remove(&id)) {
-            Some(buffer) => unsafe { buffer.Close() },
+            Some((buffer, _)) => unsafe { buffer.Close() },
             None => Ok(()),
         }
-    })?;
-    Ok(bytes)
+    })
 }

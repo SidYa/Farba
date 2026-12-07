@@ -70,8 +70,9 @@ fn blur_halo(sigma: f32) -> usize {
     box_sizes(sigma).iter().map(|b| b / 2).sum::<usize>() + 1
 }
 
-/// Odd box widths whose three passes approximate a Gaussian of `sigma`.
-fn box_sizes(sigma: f32) -> [usize; 3] {
+/// Odd box widths whose three passes approximate a Gaussian of `sigma` (also used by the
+/// selection's feathering).
+pub(crate) fn box_sizes(sigma: f32) -> [usize; 3] {
     let n = 3.0;
     let ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
     let mut wl = ideal.floor() as usize;
@@ -474,9 +475,8 @@ fn smooth(
 }
 
 /// The tiles changed by effect output rows (straight RGBA, `w` wide, starting at layer row
-/// `y0`, whole tile rows), blended with the original rows by the selection; alpha of the effect is used
-/// only by the blurs (they may spread pixels).
-#[allow(clippy::too_many_arguments)]
+/// `y0`, whole tile rows), blended with the original rows by the selection; alpha of the
+/// effect is used only by the blurs (they may spread pixels).
 fn changed_tiles(
     surface: &Surface,
     pos: (i32, i32),
@@ -509,7 +509,11 @@ fn changed_tiles(
                             q[c] = ((p[c] as u32 * (255 - k) + q[c] as u32 * k + 127) / 255) as u8;
                         }
                     }
-                    if q != [p[0], p[1], p[2], p[3]] {
+                    // The colour of a pixel that stays fully transparent is invisible: leave
+                    // it, so transparent tiles are not allocated (or kept in the history)
+                    // just because an effect changed their hidden colour.
+                    let invisible = p[3] == 0 && q[3] == 0;
+                    if !invisible && q != [p[0], p[1], p[2], p[3]] {
                         let buf = tile.get_or_insert_with(|| {
                             surface
                                 .tile(tx as u32, ty as u32)
@@ -637,6 +641,31 @@ mod tests {
         };
         apply(&mut s, (0, 0), (10, 10), None, e);
         assert!(px(&s, 0, 0)[0] < 10 && px(&s, 9, 0)[0] > 245);
+    }
+
+    #[test]
+    fn transparent_tiles_stay_unallocated() {
+        // The hidden colour of transparent pixels changes, but nothing visible does.
+        let mut s = Surface::new(130, 130);
+        let e = Effect::BlackWhite {
+            red: 30.0,
+            green: 59.0,
+            blue: 11.0,
+            contrast: -100.0,
+            sepia: 0.0,
+        };
+        apply(&mut s, (0, 0), (130, 130), None, e);
+        let mut b = Surface::new(130, 130);
+        apply(
+            &mut b,
+            (0, 0),
+            (130, 130),
+            None,
+            Effect::GaussianBlur { sigma: 3.0 },
+        );
+        for s in [&s, &b] {
+            assert!((0..3).all(|ty| (0..3).all(|tx| !s.is_allocated(tx, ty))));
+        }
     }
 
     #[test]

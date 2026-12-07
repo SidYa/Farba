@@ -239,7 +239,11 @@ pub unsafe extern "C" fn farba_addon_call(
     out_json: *mut FarbaBuf,
     out_data: *mut FarbaBuf,
 ) -> i32 {
-    let req = unsafe { std::slice::from_raw_parts(req, req_len) };
+    let req: &[u8] = if req.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(req, req_len) }
+    };
     let (code, reply, data) = match call(req) {
         Ok((reply, data)) => (0, reply, data),
         Err(e) => (1, json!({ "error": e }).to_string(), Vec::new()),

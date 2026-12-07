@@ -17,7 +17,7 @@ document.addEventListener("contextmenu", (e) => {
 });
 
 // Startup timing (logged only with FARBA_STARTUP_LOG, see startup_mark in the backend).
-void invoke("startup_mark", { stage: "script" });
+invoke("startup_mark", { stage: "script" }).catch(() => {});
 
 const app = mount(App, { target: document.getElementById("app")! });
 

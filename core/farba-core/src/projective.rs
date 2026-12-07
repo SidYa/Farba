@@ -194,38 +194,10 @@ pub const MAX_SIDE: u32 = 32768;
 /// Largest area of a rendered result (pixels).
 pub const MAX_AREA: u64 = 400_000_000;
 
-#[inline]
-fn kernel(interp: Interpolation, x: f64) -> f64 {
-    let x = x.abs();
-    match interp {
-        Interpolation::Cubic => {
-            let a = -0.5;
-            if x < 1.0 {
-                (a + 2.0) * x * x * x - (a + 3.0) * x * x + 1.0
-            } else if x < 2.0 {
-                a * x * x * x - 5.0 * a * x * x + 8.0 * a * x - 4.0 * a
-            } else {
-                0.0
-            }
-        }
-        Interpolation::Lanczos => {
-            if x < 1e-9 {
-                1.0
-            } else if x < 3.0 {
-                let px = std::f64::consts::PI * x;
-                3.0 * px.sin() * (px / 3.0).sin() / (px * px)
-            } else {
-                0.0
-            }
-        }
-        _ => (1.0 - x).max(0.0),
-    }
-}
-
 /// Lanczos-3 kernel sampled on [0, 3) in 1/1024 steps (sin is too slow per tap).
 static LANCZOS: std::sync::LazyLock<Vec<f64>> = std::sync::LazyLock::new(|| {
     (0..3 * 1024 + 2)
-        .map(|i| kernel(Interpolation::Lanczos, i as f64 / 1024.0))
+        .map(|i| Interpolation::Lanczos.weight(i as f64 / 1024.0))
         .collect()
 });
 

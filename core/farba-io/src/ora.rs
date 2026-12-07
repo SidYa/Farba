@@ -338,7 +338,10 @@ fn walk(
                 mode_note(n, notes);
                 walk(
                     n,
-                    (offset.0 + int(n, "x"), offset.1 + int(n, "y")),
+                    (
+                        offset.0.saturating_add(int(n, "x")),
+                        offset.1.saturating_add(int(n, "y")),
+                    ),
                     opacity_mul * opacity(n),
                     shown && visible(n),
                     out,
@@ -361,8 +364,8 @@ fn walk(
                 out.push(Found {
                     layer: StackLayer {
                         name: attr(n, "name").unwrap_or_default().to_string(),
-                        x: offset.0 + int(n, "x"),
-                        y: offset.1 + int(n, "y"),
+                        x: offset.0.saturating_add(int(n, "x")),
+                        y: offset.1.saturating_add(int(n, "y")),
                         width: 0,
                         height: 0,
                         opacity: opacity_mul * opacity(n),
@@ -414,6 +417,18 @@ fn decode(bytes: &[u8], grey: bool) -> Result<(u32, u32, Vec<u8>), String> {
     })
 }
 
+/// The bytes [`decode`] will produce for an image entry, from its header alone (0 when it
+/// cannot be read: `decode` then fails too).
+fn decoded_len(bytes: &[u8], grey: bool) -> usize {
+    let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok());
+    dims.map_or(0, |(w, h)| {
+        w as usize * h as usize * if grey { 1 } else { 4 }
+    })
+}
+
 /// True if `path` is an OpenRaster file (by its `mimetype` entry).
 pub fn is_ora(path: &Path) -> bool {
     let Ok(file) = File::open(path) else {
@@ -462,24 +477,27 @@ pub fn read(path: &Path) -> Result<(Stack, Vec<u8>), String> {
         grey: bool,
     }
     let mut jobs = Vec::new();
+    // Every entry is decoded at once, so the sizes (read from the image headers) are added
+    // up first: many layers pointing at one big image must not exhaust the memory.
+    let (mut read_bytes, mut pixel_bytes) = (0usize, 0usize);
+    let mut push = |bytes: Vec<u8>, grey: bool| -> Result<(), String> {
+        read_bytes += bytes.len();
+        pixel_bytes += decoded_len(&bytes, grey);
+        if read_bytes > MAX_BYTES || pixel_bytes > MAX_BYTES {
+            return Err("The image is too large to open".into());
+        }
+        jobs.push(Job { bytes, grey });
+        Ok(())
+    };
     for f in &found {
-        jobs.push(Job {
-            bytes: read_entry(&mut zip, &f.src)?,
-            grey: false,
-        });
+        push(read_entry(&mut zip, &f.src)?, false)?;
         if let Some((src, _)) = &f.source {
-            jobs.push(Job {
-                bytes: read_entry(&mut zip, src).unwrap_or_default(),
-                grey: false,
-            });
+            push(read_entry(&mut zip, src).unwrap_or_default(), false)?;
         }
     }
     let sel_src = image.attribute((NS, "selection"));
     if let Some(src) = sel_src {
-        jobs.push(Job {
-            bytes: read_entry(&mut zip, src).unwrap_or_default(),
-            grey: true,
-        });
+        push(read_entry(&mut zip, src).unwrap_or_default(), true)?;
     }
     let texts: Vec<Option<String>> = found
         .iter()

@@ -7,7 +7,7 @@
 // Selection and caret follow the layout the backend returns (character boundaries per
 // line). The floating style editor (TextStyleEditor.svelte) styles the selected fragment, or
 // the text typed next when nothing is selected.
-import type { Doc } from "../documents.svelte";
+import { onDocumentClosed, type Doc } from "../documents.svelte";
 import { notify } from "../notify.svelte";
 import { palette } from "../palette.svelte";
 import { tools } from "../tools.svelte";
@@ -210,14 +210,18 @@ class TextTool {
     this.onchange();
   }
 
+  /** Drops the editing without touching the core. */
+  forget() {
+    this.edit = undefined;
+    this.boxDrag = undefined;
+    this.selecting = false;
+    this.finishWhenDone = false;
+  }
+
   /** The core ended the editing (undo, another change): forget it. */
   check() {
     const e = this.edit;
-    if (e && e.doc.core.text_editing !== e.layer && !this.rendering) {
-      this.edit = undefined;
-      this.boxDrag = undefined;
-      this.selecting = false;
-    }
+    if (e && e.doc.core.text_editing !== e.layer && !this.rendering) this.forget();
   }
 
   // ---- rendering ----
@@ -243,7 +247,11 @@ class TextTool {
         const spec = e.spec;
         const r = await renderText(spec);
         try {
-          if (this.edit?.layer === e.layer && e.doc.core.text_editing === e.layer) {
+          if (
+            this.edit?.doc === e.doc &&
+            this.edit.layer === e.layer &&
+            e.doc.core.text_editing === e.layer
+          ) {
             e.doc.core.text_update(
               JSON.stringify(spec),
               r.width,
@@ -298,7 +306,12 @@ class TextTool {
       this.focus();
       return;
     }
-    if (ed) this.finish();
+    if (ed) {
+      this.finish();
+      // Still rendering the last change: it ends when that is done. Starting another text
+      // now would end that one instead.
+      if (this.edit) return;
+    }
     // A click on a text layer edits it (the topmost visible one under the pointer).
     const target = [...doc.layers]
       .reverse()
@@ -610,3 +623,8 @@ class TextTool {
 }
 
 export const textTool = new TextTool();
+
+// A closed image's editing is dropped (its WASM document is freed).
+onDocumentClosed((doc) => {
+  if (textTool.edit?.doc === doc) textTool.forget();
+});

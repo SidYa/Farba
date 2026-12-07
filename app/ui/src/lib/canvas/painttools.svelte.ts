@@ -12,7 +12,7 @@
 // instead, of what is seen, with a magnifying loupe (owner requests 2026-10-14, 2026-11-11);
 // the Viewport does the picking. The Paintbrush has a Brush and a Pencil mode (the Pencil
 // tool before 2026-11-11).
-import type { Doc } from "../documents.svelte";
+import { onDocumentClosed, type Doc } from "../documents.svelte";
 import { notify } from "../notify.svelte";
 import { palette, type Rgba } from "../palette.svelte";
 import { prefs } from "../prefs.svelte";
@@ -100,6 +100,20 @@ class PaintTools {
 
   cancel() {
     this.gradient = undefined;
+  }
+
+  /** `doc` was closed: drop everything that refers to it (its WASM document is freed). */
+  forget(doc: Doc) {
+    if (this.painting === doc) {
+      this.painting = undefined;
+      this.strokeDelta = undefined;
+    }
+    if (this.gradient?.doc === doc) this.gradient = undefined;
+    if (this.last?.doc === doc) this.last = undefined;
+    if (this.source?.doc === doc) {
+      this.source = undefined;
+      this.aligned = undefined;
+    }
   }
 
   /** Left button down with a paint tool at image point `(ix, iy)`. */
@@ -366,3 +380,5 @@ function stroke(ctx: CanvasRenderingContext2D, dashed = true) {
 }
 
 export const paintTools = new PaintTools();
+
+onDocumentClosed((doc) => paintTools.forget(doc));

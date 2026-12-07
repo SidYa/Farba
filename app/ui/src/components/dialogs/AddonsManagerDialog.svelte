@@ -41,8 +41,11 @@
   async function loadSettings(id: string) {
     error = "";
     try {
-      items = await addonSettings(id);
+      const list = await addonSettings(id);
+      // Another add-on's settings were opened (or these closed) meanwhile.
+      if (open_ === id) items = list;
     } catch (e) {
+      if (open_ !== id) return;
       items = [];
       error = errorText(e);
     }
@@ -177,7 +180,10 @@
                   <button
                     type="button"
                     class="small"
-                    onclick={() => void invoke("addon_open_folder", { path: s.folder })}
+                    onclick={() =>
+                      invoke("addon_open_folder", { path: s.folder }).catch((e) =>
+                        notify(errorText(e), "error"),
+                      )}
                   >
                     Folder
                   </button>

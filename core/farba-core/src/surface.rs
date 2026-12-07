@@ -144,9 +144,6 @@ impl Surface {
         self.tiles.fill(Some(tile));
     }
 
-    /// Indices of the tiles that differ from `other` by identity (not shared through the
-    /// same `Arc`). Shared tiles are immutable, so a shared tile is unchanged. Both surfaces
-    /// must have the same size.
     /// Shares `other`'s tiles wherever this surface (of the same size) has the same pixels,
     /// so pixels computed elsewhere (the native backend) only count, upload and use history
     /// memory for the tiles that really changed.
@@ -164,6 +161,9 @@ impl Surface {
         }
     }
 
+    /// Indices of the tiles that differ from `other` by identity (not shared through the
+    /// same `Arc`). Shared tiles are immutable, so a shared tile is unchanged. Both surfaces
+    /// must have the same size.
     pub fn diff_tiles(&self, other: &Surface) -> Vec<u32> {
         debug_assert_eq!((self.width, self.height), (other.width, other.height));
         self.tiles

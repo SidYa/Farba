@@ -467,6 +467,11 @@ fn unpredict(buf: &mut [u8], w: usize, h: usize, depth: u16) {
     }
 }
 
+/// The extent `b - a` of a rectangle side, 0 when negative (no overflow on any input).
+fn span(a: i32, b: i32) -> usize {
+    (b as i64 - a as i64).max(0) as usize
+}
+
 /// Bytes per row of one channel.
 fn row_bytes(w: usize, depth: u16) -> usize {
     match depth {
@@ -500,7 +505,8 @@ fn channel(data: &[u8], compression: u16, w: usize, h: usize, depth: u16, psb: b
             }
         }
         2 | 3 => {
-            let mut z = flate2::read::ZlibDecoder::new(data);
+            // Never inflate more than the channel needs (a hostile stream can be huge).
+            let mut z = flate2::read::ZlibDecoder::new(data).take(out.len() as u64);
             let mut buf = Vec::with_capacity(out.len());
             let _ = z.read_to_end(&mut buf);
             let n = out.len().min(buf.len());
@@ -532,7 +538,7 @@ fn sample(ch: &[u8], i: usize, depth: u16) -> f32 {
     }
 }
 
-fn linear_to_srgb(v: f32) -> f32 {
+pub(crate) fn linear_to_srgb(v: f32) -> f32 {
     if v <= 0.003_130_8 {
         v * 12.92
     } else {
@@ -540,7 +546,7 @@ fn linear_to_srgb(v: f32) -> f32 {
     }
 }
 
-fn to8(v: f32) -> u8 {
+pub(crate) fn to8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
@@ -564,11 +570,20 @@ fn lab_to_rgb(l: f32, a: f32, b: f32) -> [f32; 3] {
     [r, g, bl].map(|v| linear_to_srgb(v.clamp(0.0, 1.0)))
 }
 
-/// Combines decoded colour channels (in mode order) and alpha into straight RGBA8.
-fn to_rgba(h: &Header, colour: &[Vec<u8>], alpha: Option<&[u8]>, n: usize) -> Vec<u8> {
+/// Combines decoded colour channels (in mode order) and alpha into straight RGBA8
+/// (`n` pixels, `w` per row).
+fn to_rgba(h: &Header, colour: &[Vec<u8>], alpha: Option<&[u8]>, w: usize, n: usize) -> Vec<u8> {
     let d = h.depth;
     let mut out = vec![0u8; n * 4];
-    let get = |c: usize, i: usize| colour.get(c).map_or(0.0, |ch| sample(ch, i, d));
+    // 1-bit rows are padded to whole bytes: the sample index of pixel `i`.
+    let at = |i: usize| {
+        if d == 1 {
+            i / w * w.div_ceil(8) * 8 + i % w
+        } else {
+            i
+        }
+    };
+    let get = |c: usize, i: usize| colour.get(c).map_or(0.0, |ch| sample(ch, at(i), d));
     for i in 0..n {
         let rgb: [f32; 3] = match h.mode {
             Mode::Rgb => [get(0, i), get(1, i), get(2, i)],
@@ -593,7 +608,7 @@ fn to_rgba(h: &Header, colour: &[Vec<u8>], alpha: Option<&[u8]>, n: usize) -> Ve
                 [at(0), at(1), at(2)]
             }
         };
-        let a = alpha.map_or(1.0, |a| sample(a, i, d));
+        let a = alpha.map_or(1.0, |a| sample(a, at(i), d));
         let o = &mut out[i * 4..i * 4 + 4];
         o[0] = to8(rgb[0]);
         o[1] = to8(rgb[1]);
@@ -625,26 +640,39 @@ fn layer_info(c: &mut Cursor, end: usize, h: &Header) -> R<Vec<(Record, Option<P
     let mut out = Vec::with_capacity(count);
     let mut total = 0usize;
     for r in records {
-        let w = (r.right - r.left).max(0) as usize;
-        let ht = (r.bottom - r.top).max(0) as usize;
+        let w = span(r.left, r.right);
+        let ht = span(r.top, r.bottom);
+        // Only pixel layers are decoded; sizes are checked before anything is allocated.
+        let wanted = w > 0 && ht > 0 && r.section == 0;
+        if wanted {
+            if w > MAX_SIDE as usize || ht > MAX_SIDE as usize {
+                return Err(format!("Unsupported layer size {w} x {ht}"));
+            }
+            total += w * ht * 4;
+            if total > MAX_BYTES {
+                return Err("The image is too large to open".into());
+            }
+        }
         let mut colour: Vec<Vec<u8>> = vec![Vec::new(); nc];
         let mut alpha = None;
         let mut mask = None;
         for &(id, len) in &r.channels {
             let data = c.take(len.min(end.saturating_sub(c.p)))?;
-            if data.len() < 2 {
+            if !wanted || data.len() < 2 {
                 continue;
             }
             let comp = u16::from_be_bytes([data[0], data[1]]);
             let (cw, ch) = match (id, &r.mask) {
-                (-2, Some(m)) => (
-                    (m.right - m.left).max(0) as usize,
-                    (m.bottom - m.top).max(0) as usize,
-                ),
+                (-2, Some(m)) => (span(m.left, m.right), span(m.top, m.bottom)),
                 (-2 | -3, _) => continue,
                 _ => (w, ht),
             };
-            if cw == 0 || ch == 0 || cw > MAX_SIDE as usize || ch > MAX_SIDE as usize {
+            if cw == 0
+                || ch == 0
+                || cw > MAX_SIDE as usize
+                || ch > MAX_SIDE as usize
+                || row_bytes(cw, h.depth) * ch > MAX_BYTES
+            {
                 continue;
             }
             let decoded = channel(&data[2..], comp, cw, ch, h.depth, c.psb)?;
@@ -655,20 +683,13 @@ fn layer_info(c: &mut Cursor, end: usize, h: &Header) -> R<Vec<(Record, Option<P
                 _ => {}
             }
         }
-        let pixels = if w > 0 && ht > 0 && r.section == 0 {
-            if w > MAX_SIDE as usize || ht > MAX_SIDE as usize {
-                return Err(format!("Unsupported layer size {w} x {ht}"));
-            }
-            total += w * ht * 4;
-            if total > MAX_BYTES {
-                return Err("The image is too large to open".into());
-            }
+        let pixels = if wanted {
             for ch in colour.iter_mut() {
                 if ch.is_empty() {
                     *ch = vec![0; row_bytes(w, h.depth) * ht];
                 }
             }
-            let mut rgba = to_rgba(h, &colour, alpha.as_deref(), w * ht);
+            let mut rgba = to_rgba(h, &colour, alpha.as_deref(), w, w * ht);
             if let (Some(m), Some(info)) = (&mask, &r.mask)
                 && !info.disabled
             {
@@ -697,12 +718,13 @@ fn apply_mask(
     info: &MaskInfo,
     depth: u16,
 ) {
-    let mw = (info.right - info.left).max(0) as usize;
-    let mh = (info.bottom - info.top).max(0) as usize;
+    let mw = span(info.left, info.right);
+    let mh = span(info.top, info.bottom);
     let rows = rgba.len() / 4 / w.max(1);
     for y in 0..rows {
         for x in 0..w {
-            let (ix, iy) = (lx + x as i32 - info.left, ly + y as i32 - info.top);
+            let ix = lx as i64 + x as i64 - info.left as i64;
+            let iy = ly as i64 + y as i64 - info.top as i64;
             let v = if ix >= 0 && iy >= 0 && (ix as usize) < mw && (iy as usize) < mh {
                 to8(sample(m, iy as usize * mw + ix as usize, depth))
             } else {
@@ -717,15 +739,20 @@ fn apply_mask(
 /// The merged image (the document without layers).
 fn merged(c: &mut Cursor, h: &Header) -> R<Vec<u8>> {
     let (w, ht) = (h.width as usize, h.height as usize);
+    if w * ht * 4 > MAX_BYTES {
+        return Err("The image is too large to open".into());
+    }
     let comp = c.u16()?;
     let n = h.channels;
+    // Only the colour channels are decoded (alpha and spot channels are not used).
+    let nc = colour_channels(h.mode).min(n);
     let rb = row_bytes(w, h.depth);
     let rest = &c.d[c.p..];
-    let mut chans: Vec<Vec<u8>> = Vec::with_capacity(n);
+    let mut chans: Vec<Vec<u8>> = Vec::with_capacity(nc);
     match comp {
         0 => {
             // A cut-off file keeps what is there (the rest stays empty).
-            for k in 0..n {
+            for k in 0..nc {
                 let mut ch = vec![0u8; rb * ht];
                 let from = (k * rb * ht).min(rest.len());
                 let src = &rest[from..((k + 1) * rb * ht).min(rest.len())];
@@ -738,7 +765,7 @@ fn merged(c: &mut Cursor, h: &Header) -> R<Vec<u8>> {
             let cw = if c.psb { 4 } else { 2 };
             let counts = rest.get(..n * ht * cw).ok_or(TRUNCATED)?;
             let mut pos = n * ht * cw;
-            for k in 0..n {
+            for k in 0..nc {
                 let mut ch = vec![0u8; rb * ht];
                 for (y, row) in ch.chunks_exact_mut(rb).enumerate() {
                     let j = (k * ht + y) * cw;
@@ -755,10 +782,10 @@ fn merged(c: &mut Cursor, h: &Header) -> R<Vec<u8>> {
             }
         }
         2 | 3 => {
-            let mut z = flate2::read::ZlibDecoder::new(rest);
+            let mut z = flate2::read::ZlibDecoder::new(rest).take((nc * rb * ht) as u64);
             let mut buf = Vec::new();
             let _ = z.read_to_end(&mut buf);
-            for k in 0..n {
+            for k in 0..nc {
                 let mut ch = vec![0u8; rb * ht];
                 let from = (k * rb * ht).min(buf.len());
                 let src = &buf[from..((k + 1) * rb * ht).min(buf.len())];
@@ -771,12 +798,12 @@ fn merged(c: &mut Cursor, h: &Header) -> R<Vec<u8>> {
         }
         c => return Err(format!("Unsupported compression {c}")),
     }
-    let nc = colour_channels(h.mode).min(chans.len());
-    Ok(to_rgba(h, &chans[..nc], None, w * ht))
+    Ok(to_rgba(h, &chans, None, w, w * ht))
 }
 
-/// The merged image stored in the file (what Photoshop shows), for tests and as a fallback.
-pub fn read_merged(data: &[u8]) -> R<(u32, u32, Vec<u8>)> {
+/// The merged image stored in the file (what Photoshop shows), to compare with in tests.
+#[cfg(test)]
+fn read_merged(data: &[u8]) -> R<(u32, u32, Vec<u8>)> {
     let mut c = Cursor {
         d: data,
         p: 0,
@@ -816,7 +843,7 @@ pub fn read_bytes(data: &[u8], resolve: FontResolver) -> R<(Stack, Vec<u8>)> {
     let mut layers = Vec::new();
     if lm_len > 0 {
         let li_len = c.len()?;
-        let li_end = c.p + li_len;
+        let li_end = c.p.saturating_add(li_len);
         if li_len > 0 {
             // Some writers store a too small section length: read up to the end of the file.
             layers = layer_info(&mut c, data.len(), &h)?;
@@ -830,16 +857,12 @@ pub fn read_bytes(data: &[u8], resolve: FontResolver) -> R<(Stack, Vec<u8>)> {
         // 16 / 32-bit documents keep their layers in an additional block.
         if layers.is_empty() {
             let mut found = None;
-            let start = c.p;
             tagged_blocks(&mut c, lm_end, |key, d| {
                 if matches!(key, b"Lr16" | b"Lr32" | b"Layr") && found.is_none() {
-                    found = Some(
-                        d.as_ptr() as usize - data.as_ptr() as usize
-                            ..d.as_ptr() as usize - data.as_ptr() as usize + d.len(),
-                    );
+                    let start = d.as_ptr() as usize - data.as_ptr() as usize;
+                    found = Some(start..start + d.len());
                 }
             })?;
-            let _ = start;
             if let Some(range) = found {
                 let mut sub = Cursor {
                     d: data,
@@ -1046,8 +1069,9 @@ fn clip(px: &mut Pixels, base: &Pixels) {
     let w = px.w as usize;
     for y in 0..px.h as usize {
         for x in 0..w {
-            let (bx, by) = (px.x + x as i32 - base.x, px.y + y as i32 - base.y);
-            let ba = if bx >= 0 && by >= 0 && (bx as u32) < base.w && (by as u32) < base.h {
+            let bx = px.x as i64 + x as i64 - base.x as i64;
+            let by = px.y as i64 + y as i64 - base.y as i64;
+            let ba = if bx >= 0 && by >= 0 && bx < base.w as i64 && by < base.h as i64 {
                 base.rgba[(by as usize * base.w as usize + bx as usize) * 4 + 3]
             } else {
                 0

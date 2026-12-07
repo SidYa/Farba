@@ -9,8 +9,6 @@ use std::path::Path;
 
 use image::{DynamicImage, ImageDecoder, ImageReader};
 
-use crate::stack::MAX_SIDE;
-
 /// A decoded image waiting to be written as RGBA8. `width` / `height` are the size after
 /// orientation.
 pub struct Decoded {
@@ -161,7 +159,7 @@ fn open_image(path: &Path) -> image::ImageResult<Decoded> {
         .into_decoder()?;
     let orientation = decoder.orientation().map(|o| o.to_exif()).unwrap_or(1);
     let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+    if !crate::stack::size_ok(w, h) {
         return Err(image::ImageError::Unsupported(
             image::error::UnsupportedError::from_format_and_kind(
                 image::error::ImageFormatHint::Unknown,

@@ -15,7 +15,7 @@ import { invokeShared, sendShared } from "./ipc/shared";
 import { notify } from "./notify.svelte";
 import { loadSetting, saveSetting } from "./settings";
 import { confirmRasterize } from "./textguard";
-import { wasmBytes } from "./wasm/core";
+import { copyOut } from "./wasm/core";
 
 export interface AddonAction {
   id: string;
@@ -140,7 +140,7 @@ export async function addonSettingsAction(id: string, action: string): Promise<s
 }
 
 export function cancelAddon() {
-  if (addons.running) void invoke("addon_cancel", { id: addons.running.addon });
+  if (addons.running) invoke("addon_cancel", { id: addons.running.addon }).catch(() => {});
 }
 
 export function formatBytes(n: number): string {
@@ -163,28 +163,29 @@ async function runAction(doc: Doc, addon: Addon, action: AddonAction) {
     addon: addon.id,
   };
   void openDialog(AddonProgressDialog, {});
-  const unlisten = await listen<{ addon: string; text?: string; fraction?: number }>(
-    "addon-progress",
-    (e) => {
-      if (addons.running && e.payload.addon === addon.id)
-        addons.running = {
-          ...addons.running,
-          text: e.payload.text ?? addons.running.text,
-          fraction: e.payload.fraction ?? -1,
-        };
-    },
-  );
+  let unlisten: (() => void) | undefined;
   try {
+    unlisten = await listen<{ addon: string; text?: string; fraction?: number }>(
+      "addon-progress",
+      (e) => {
+        if (addons.running && e.payload.addon === addon.id)
+          addons.running = {
+            ...addons.running,
+            text: e.payload.text ?? addons.running.text,
+            fraction: e.payload.fraction ?? -1,
+          };
+      },
+    );
     const len = width * height * 4;
-    const ptr = doc.core.layer_pixels(id);
-    try {
-      await sendShared(len, (dst) => dst.set(wasmBytes(ptr, len)), "addon_put_pixels", {
-        width,
-        height,
-      });
-    } finally {
-      doc.core.free_pixels();
-    }
+    // The pixels are read when the shared buffer is there (the core's output buffer is
+    // not kept across an await).
+    const fill = (dst: Uint8Array) => {
+      const l = doc.layer(id);
+      if (!documents.list.includes(doc) || l?.width !== width || l.height !== height)
+        throw new Error("The layer changed");
+      copyOut(doc.core, doc.core.layer_pixels(id), len, dst);
+    };
+    await sendShared(len, fill, "addon_put_pixels", { width, height });
     const r = await invokeShared<{ reply: { status?: string } }>("addon_run", {
       addon: addon.id,
       request: { action: action.id, values: addonValues(addon.id) },
@@ -213,7 +214,7 @@ async function runAction(doc: Doc, addon: Addon, action: AddonAction) {
       });
     }
   } finally {
-    unlisten();
+    unlisten?.();
     addons.running = undefined;
   }
 }

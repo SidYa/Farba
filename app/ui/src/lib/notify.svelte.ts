@@ -10,3 +10,8 @@ export function notify(text: string, kind: "info" | "error" = "info") {
   clearTimeout(timer);
   if (kind === "info") timer = setTimeout(() => (message.text = ""), 5000);
 }
+
+/** Shows a failure of a fire-and-forget backend call in the status bar. */
+export function notifyFailure(p: Promise<unknown>) {
+  p.catch((e: unknown) => notify(e instanceof Error ? e.message : String(e), "error"));
+}

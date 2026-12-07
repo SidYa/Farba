@@ -112,6 +112,7 @@
     for (let i = 0; i < changes.length;) {
       const id = changes[i]!;
       const n = changes[i + 1]!;
+      doc.touchLayer(id);
       if (n === FULL) {
         full.add(id);
         i += 2;
@@ -246,10 +247,7 @@
     if (!lines.length) return;
     const dpr = devicePixelRatio;
     const { width, height } = overlayEl;
-    const css = (name: string) =>
-      `rgb(${cssColor(name)
-        .map((c) => Math.round(c * 255))
-        .join(",")})`;
+    const c = colors();
     overlay.save();
     overlay.lineWidth = dpr;
     for (const g of lines) {
@@ -264,10 +262,10 @@
       }
       // Dashes of the guide colour over a dark line, visible on any image.
       overlay.setLineDash([]);
-      overlay.strokeStyle = css("--guide-back");
+      overlay.strokeStyle = c.guideBack;
       overlay.stroke();
       overlay.setLineDash([4 * dpr, 4 * dpr]);
-      overlay.strokeStyle = css(g.active ? "--guide-active" : "--guide");
+      overlay.strokeStyle = g.active ? c.guideActive : c.guide;
       overlay.stroke();
     }
     overlay.restore();
@@ -284,6 +282,7 @@
     const v = doc.view;
     const dpr = devicePixelRatio;
     const mv = moveTool.preview?.doc === doc ? moveTool.preview : undefined;
+    const c = colors();
     overlay.save();
     overlay.lineWidth = dpr;
     for (const l of doc.layers) {
@@ -300,10 +299,10 @@
         Math.round(l.height * v.zoom),
       );
       overlay.setLineDash([]);
-      overlay.strokeStyle = "#000";
+      overlay.strokeStyle = c.boundsBack;
       overlay.stroke();
       overlay.setLineDash([4 * dpr, 4 * dpr]);
-      overlay.strokeStyle = "#ffe000";
+      overlay.strokeStyle = c.bounds;
       overlay.stroke();
     }
     overlay.restore();
@@ -323,6 +322,22 @@
       .join(",")})`;
   }
 
+  /** The overlay's theme colours, read once per theme change (getComputedStyle is too slow
+   *  for every overlay frame: the loupe redraws on each pointer move). */
+  let overlayColors:
+    | Record<"canvas" | "guide" | "guideActive" | "guideBack" | "bounds" | "boundsBack", string>
+    | undefined;
+  function colors() {
+    return (overlayColors ??= {
+      canvas: cssRgb("--bg-canvas"),
+      guide: cssRgb("--guide"),
+      guideActive: cssRgb("--guide-active"),
+      guideBack: cssRgb("--guide-back"),
+      bounds: cssRgb("--layer-bounds"),
+      boundsBack: cssRgb("--layer-bounds-back"),
+    });
+  }
+
   function drawOverlay(doc: Doc | undefined) {
     overlay.clearRect(0, 0, overlayEl.width, overlayEl.height);
     if (doc) drawLayerBounds(doc);
@@ -330,21 +345,12 @@
     selectTools.drawOverlay(overlay, doc);
     paintTools.drawOverlay(overlay, doc, tools.active);
     transformTools.drawOverlay(overlay, doc);
-    if (tools.active === CROP_TOOL) cropTool.drawOverlay(overlay, doc, cssRgb("--bg-canvas"));
+    if (tools.active === CROP_TOOL) cropTool.drawOverlay(overlay, doc, colors().canvas);
     if (tools.active === "text" || textTool.edit) textTool.drawOverlay(overlay, doc, blinkOn);
     if (doc && hover && loupeShown()) {
       const primary = picking?.primary ?? true;
       const current = picking?.before ?? (primary ? palette.primary : palette.secondary);
-      drawLoupe(
-        overlay,
-        doc,
-        hover.sx,
-        hover.sy,
-        hover.ix,
-        hover.iy,
-        current,
-        cssRgb("--bg-canvas"),
-      );
+      drawLoupe(overlay, doc, hover.sx, hover.sy, hover.ix, hover.iy, current, colors().canvas);
     }
   }
 
@@ -466,6 +472,7 @@
     // Read the colours on the next frame: App applies data-theme in its own effect, which
     // runs after this (child) effect, and the renderer is created in onMount.
     requestAnimationFrame(() => {
+      overlayColors = undefined;
       if (!renderer) return;
       renderer.theme = {
         background: cssColor("--bg-canvas"),
@@ -481,8 +488,7 @@
   });
 
   /** Image point for the selection tools: Rectangle / Ellipse Select snap to guides. */
-  function selectPoint(doc: Doc, e: PointerEvent): [number, number] {
-    const p = screenToImage(doc.view, ...devicePoint(e));
+  function selectPoint(doc: Doc, p: [number, number]): [number, number] {
     return tools.active === "rect-select" || tools.active === "ellipse-select"
       ? snap(doc, ...p)
       : p;
@@ -494,8 +500,10 @@
    *  at a handle, move inside). */
   let cropCursor = $state("");
 
-  function devicePoint(e: { clientX: number; clientY: number }): [number, number] {
-    const r = canvasEl.getBoundingClientRect();
+  function devicePoint(
+    e: { clientX: number; clientY: number },
+    r: DOMRect = canvasEl.getBoundingClientRect(),
+  ): [number, number] {
     const dpr = devicePixelRatio;
     return [(e.clientX - r.left) * dpr, (e.clientY - r.top) * dpr];
   }
@@ -553,7 +561,12 @@
       paintTools.down(doc, tool, e, ...screenToImage(doc.view, ...devicePoint(e)));
       requestDraw();
     } else if (e.button === 0 && SELECTION_TOOLS.includes(tool)) {
-      selectTools.down(doc, tool, e, ...selectPoint(doc, e));
+      selectTools.down(
+        doc,
+        tool,
+        e,
+        ...selectPoint(doc, screenToImage(doc.view, ...devicePoint(e))),
+      );
       requestDraw();
     } else if (tool === "color-picker" && (e.button === 0 || e.button === 2)) {
       const primary = e.button === 0;
@@ -596,17 +609,18 @@
       };
       return;
     }
+    // One layout read per event (the coalesced events of a stroke share it).
+    const r = canvasEl.getBoundingClientRect();
+    const [sx, sy] = devicePoint(e, r);
     if (guideDrag.doc === doc && guideDrag.index !== undefined) {
-      // A guide moved with the Move tool; dragged off the canvas it is removed.
-      const r = canvasEl.getBoundingClientRect();
-      const inside =
+      // A dragged guide; dragged off the canvas it is removed.
+      const onCanvas =
         e.clientX >= r.left && e.clientX < r.right && e.clientY >= r.top && e.clientY < r.bottom;
-      guideDrag.pos = inside
-        ? guidePos(doc.view, guideDrag.horizontal, ...devicePoint(e))
-        : undefined;
+      guideDrag.pos = onCanvas ? guidePos(doc.view, guideDrag.horizontal, sx, sy) : undefined;
       requestDraw();
       return;
     }
+    const at = screenToImage(doc.view, sx, sy);
     const dragging =
       moveTool.busy ||
       paintTools.busy ||
@@ -616,47 +630,46 @@
       textTool.busy ||
       picking !== undefined;
     if (!dragging) {
-      const gi = guideAt(doc, doc.view, ...devicePoint(e));
+      const gi = guideAt(doc, doc.view, sx, sy);
       guideHover = gi === undefined ? "" : doc.guides[gi]!.horizontal ? "row" : "col";
     } else guideHover = "";
     if (textTool.busy) {
-      textTool.move(e, screenToImage(doc.view, ...devicePoint(e)));
+      textTool.move(e, at);
       requestDraw();
     }
     if (transformTools.busy) {
-      transformTools.move(e, screenToImage(doc.view, ...devicePoint(e)));
+      transformTools.move(e, at);
       requestDraw();
     }
     if (moveTool.busy) {
-      moveTool.move(...screenToImage(doc.view, ...devicePoint(e)));
+      moveTool.move(...at);
       requestDraw();
     }
     if (cropTool.busy) {
-      cropTool.move(e, screenToImage(doc.view, ...devicePoint(e)));
+      cropTool.move(e, at);
       requestDraw();
     }
     cropCursor =
       tools.active === CROP_TOOL
-        ? cropTool.cursor(doc, screenToImage(doc.view, ...devicePoint(e)))
+        ? cropTool.cursor(doc, at)
         : SELECTION_TOOLS.includes(tools.active)
-          ? selectTools.cursor(doc, tools.active, e, ...screenToImage(doc.view, ...devicePoint(e)))
+          ? selectTools.cursor(doc, tools.active, e, ...at)
           : "";
     if (PAINT_TOOLS.includes(tools.active) || paintTools.busy) {
       const events = paintTools.busy ? (e.getCoalescedEvents?.() ?? [e]) : [e];
       if (!events.length) events.push(e);
       paintTools.move(
         e,
-        events.map((ev) => screenToImage(doc.view, ...devicePoint(ev))),
+        events.map((ev) => screenToImage(doc.view, ...devicePoint(ev, r))),
       );
       requestDraw();
     }
     if (picking?.doc === doc) pickAt(e);
     if (selectTools.busy) {
-      selectTools.move(e, ...selectPoint(doc, e));
+      selectTools.move(e, ...selectPoint(doc, at));
       requestDraw();
     }
-    const [sx, sy] = devicePoint(e);
-    const [ix, iy] = screenToImage(doc.view, sx, sy);
+    const [ix, iy] = at;
     pointer.x = Math.floor(ix);
     pointer.y = Math.floor(iy);
     hover = { sx, sy, ix, iy };
@@ -798,6 +811,11 @@
       window.removeEventListener("keydown", keys, true);
       window.removeEventListener("keyup", keys, true);
       for (const images of gpu.values()) for (const img of images.values()) img.dispose();
+      for (const mask of masks.values()) mask.dispose();
+      floatTex?.image.dispose();
+      gpu.clear();
+      masks.clear();
+      floatTex = undefined;
     };
   });
 </script>

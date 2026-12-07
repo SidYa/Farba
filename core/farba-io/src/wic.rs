@@ -25,7 +25,6 @@ use windows::Win32::System::Variant::{VARIANT, VT_UI2};
 use windows::core::{HSTRING, PWSTR, w};
 
 use crate::raster::Decoded;
-use crate::stack::MAX_SIDE;
 
 fn com() {
     // S_FALSE / RPC_E_CHANGED_MODE mean it is already initialised, which is fine.
@@ -129,7 +128,7 @@ pub(crate) fn open(path: &Path, codec: Codec) -> Result<Decoded, String> {
         let (mut w, mut h) = (0, 0);
         rgba.GetSize(&mut w, &mut h)
             .map_err(|e| e.message().to_string())?;
-        if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+        if !crate::stack::size_ok(w, h) {
             return Err(format!("Unsupported image size {w} x {h}"));
         }
         let source = Source {
@@ -144,14 +143,6 @@ pub(crate) fn open(path: &Path, codec: Codec) -> Result<Decoded, String> {
         source.copy_to(&mut data)?;
         Ok(Decoded::rotated(data, w, h, orientation))
     }
-}
-
-/// Decodes the first image of a file through WIC (HEIF / HEIC, camera RAW) to straight
-/// upright RGBA8.
-pub fn decode(path: &Path, codec: Codec) -> Result<(u32, u32, Vec<u8>), String> {
-    let d = open(path, codec)?;
-    let (w, h) = (d.width, d.height);
-    Ok((w, h, d.into_rgba()?))
 }
 
 /// Sets one encoder option.
@@ -253,7 +244,9 @@ mod tests {
             .collect();
         let path = temp("t.heic");
         encode_heic(&path, &rgb, 64, 48, 90).unwrap();
-        let (w, h, px) = decode(&path, Codec::Heif).unwrap();
+        let d = open(&path, Codec::Heif).unwrap();
+        let (w, h) = (d.width, d.height);
+        let px = d.into_rgba().unwrap();
         assert_eq!((w, h), (64, 48));
         let i = 24 * 64 + 48;
         assert!(close(&px[i * 4..i * 4 + 3], &rgb[i * 3..i * 3 + 3]));

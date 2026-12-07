@@ -69,7 +69,8 @@ fn js_err(e: DocError) -> JsError {
 }
 
 fn check_len(width: u32, height: u32, rgba: &[u8]) -> Result<(), JsError> {
-    if rgba.len() != width as usize * height as usize * 4 {
+    // In u64: on wasm32 `usize` would wrap for huge sizes and let a short buffer through.
+    if rgba.len() as u64 != width as u64 * height as u64 * 4 {
         return Err(JsError::new(
             "pixel buffer size does not match the image size",
         ));
@@ -160,7 +161,7 @@ impl DocBuilder {
 
     /// The selection: one coverage byte per image pixel.
     pub fn set_selection(&mut self, mask: &[u8]) -> Result<(), JsError> {
-        if mask.len() != self.width as usize * self.height as usize {
+        if mask.len() as u64 != self.width as u64 * self.height as u64 {
             return Err(JsError::new("selection size does not match the image size"));
         }
         self.selection = Some(Mask::from_dense(self.width, self.height, mask));
@@ -658,8 +659,8 @@ impl Doc {
     /// without a selection. Valid until the next call into the document.
     pub fn selection_tile_ptr(&self, tx: u32, ty: u32) -> usize {
         match self.inner.selection() {
-            Some(m) => m.tile(tx, ty).as_ptr() as usize,
-            None => 0,
+            Some(m) if tx < m.tiles_x() && ty < m.tiles_y() => m.tile(tx, ty).as_ptr() as usize,
+            _ => 0,
         }
     }
 
@@ -810,24 +811,16 @@ impl Doc {
     /// Address of a tile of the pixels being transformed, premultiplied (like `tile_ptr`),
     /// or 0 without a transform.
     pub fn transform_tile_ptr(&mut self, tx: u32, ty: u32) -> usize {
-        let Some(s) = self.inner.transform_float() else {
-            return 0;
-        };
-        let tile = s.tile(tx, ty);
-        if premultiply_tile(tile, &mut self.scratch[..]) {
-            self.scratch.as_ptr() as usize
-        } else {
-            tile.as_ptr() as usize
+        match self.inner.transform_float() {
+            Some(s) => premultiplied_tile_ptr(s, tx, ty, &mut self.scratch),
+            None => 0,
         }
     }
 
     /// Applies the 3x3 row-major matrix `m` (image -> image) to the transform in progress.
     pub fn transform_commit(&mut self, m: &[f64], interp: u8, label: &str) -> Result<(), JsError> {
-        let m: [f64; 9] = m
-            .try_into()
-            .map_err(|_| JsError::new("a transform needs 9 numbers"))?;
         self.inner
-            .transform_commit(Matrix(m), Interpolation::from_index(interp), label)
+            .transform_commit(matrix(m)?, Interpolation::from_index(interp), label)
             .map_err(js_err)
     }
 
@@ -895,7 +888,7 @@ impl Doc {
 
     /// Shows filtered pixels of session `serial`; false when that session has ended.
     pub fn filter_show(&mut self, serial: u32, width: u32, height: u32, rgba: &[u8]) -> bool {
-        if rgba.len() != width as usize * height as usize * 4 {
+        if check_len(width, height, rgba).is_err() {
             return false;
         }
         self.inner
@@ -914,14 +907,17 @@ impl Doc {
         selection: Option<Vec<u8>>,
     ) -> Result<(), JsError> {
         let mut layers = Vec::new();
-        let mut off = 0;
+        let mut off = 0usize;
+        let missing = || JsError::new("scaled layers are missing");
         for s in sizes.as_chunks::<2>().0 {
-            let len = s[0] as usize * s[1] as usize * 4;
-            let px = data
-                .get(off..off + len)
-                .ok_or_else(|| JsError::new("scaled layers are missing"))?;
+            let len = (s[0] as usize)
+                .checked_mul(s[1] as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(missing)?;
+            let end = off.checked_add(len).ok_or_else(missing)?;
+            let px = data.get(off..end).ok_or_else(missing)?;
             layers.push(Surface::from_rgba(s[0], s[1], px));
-            off += len;
+            off = end;
         }
         self.inner
             .scale_image_with(width, height, layers, selection)
@@ -976,7 +972,7 @@ impl Doc {
         let m = matrix(m)?;
         let rendered = |r: Option<Vec<i32>>, data: Vec<u8>, ch: usize| {
             let r = r.filter(|r| r.len() == 4 && r[2] > 0 && r[3] > 0)?;
-            (data.len() == r[2] as usize * r[3] as usize * ch).then(|| Rendered {
+            (data.len() as u64 == r[2] as u64 * r[3] as u64 * ch as u64).then(|| Rendered {
                 x: r[0],
                 y: r[1],
                 w: r[2] as u32,
@@ -1053,14 +1049,9 @@ impl Doc {
     /// `tile_size() * 4`) for texture upload, or 0 if the layer does not exist. Valid until
     /// the next call into the document.
     pub fn tile_ptr(&mut self, layer: u32, tx: u32, ty: u32) -> usize {
-        let Some(l) = self.inner.layer(layer) else {
-            return 0;
-        };
-        let tile = l.surface.tile(tx, ty);
-        if premultiply_tile(tile, &mut self.scratch[..]) {
-            self.scratch.as_ptr() as usize
-        } else {
-            tile.as_ptr() as usize
+        match self.inner.layer(layer) {
+            Some(l) => premultiplied_tile_ptr(&l.surface, tx, ty, &mut self.scratch),
+            None => 0,
         }
     }
 
@@ -1147,6 +1138,21 @@ impl Doc {
 
     pub fn free_pixels(&mut self) {
         self.out = Vec::new();
+    }
+}
+
+/// Address of a tile's premultiplied pixels for texture upload: the tile itself when it is
+/// fully opaque, otherwise a premultiplied copy in `scratch`. 0 for a tile outside the
+/// surface (a stale index after a resize must not trap).
+fn premultiplied_tile_ptr(s: &Surface, tx: u32, ty: u32, scratch: &mut Tile) -> usize {
+    if tx >= s.tiles_x() || ty >= s.tiles_y() {
+        return 0;
+    }
+    let tile = s.tile(tx, ty);
+    if premultiply_tile(tile, &mut scratch[..]) {
+        scratch.as_ptr() as usize
+    } else {
+        tile.as_ptr() as usize
     }
 }
 

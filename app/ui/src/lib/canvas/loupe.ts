@@ -33,11 +33,6 @@ function pixels(doc: Doc, px: number, py: number): Pixel[] {
   return out;
 }
 
-/** The colour under the pointer as seen (undefined outside the image). */
-export function loupeColor(doc: Doc, ix: number, iy: number): Pixel {
-  return pixels(doc, Math.floor(ix), Math.floor(iy))[(CELLS * CELLS - 1) / 2];
-}
-
 /** Straight RGBA over a checkerboard square of `light` / `dark` grey. */
 function overChecker(p: [number, number, number, number], light: boolean): string {
   const a = p[3] / 255;

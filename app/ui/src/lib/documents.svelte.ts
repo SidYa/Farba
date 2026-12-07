@@ -75,6 +75,11 @@ export class Doc {
   dirty = $state(false);
   /** Bumped by every sync: the viewport re-uploads changed tiles, the pad redraws thumbnails. */
   revision = $state(0);
+  /**
+   * Per layer id, bumped when the viewport sees that layer's pixels change (the core's
+   * `take_changes`), so a thumbnail redraws only for its own layer.
+   */
+  pixelStamps = $state<Record<number, number>>({});
 
   constructor(name: string, core: CoreDoc, path?: string) {
     this.name = name;
@@ -117,6 +122,11 @@ export class Doc {
     } finally {
       this.sync();
     }
+  }
+
+  /** Marks a layer's pixels as changed (see `pixelStamps`). */
+  touchLayer(id: number) {
+    this.pixelStamps[id] = (this.pixelStamps[id] ?? 0) + 1;
   }
 
   layer(id: number): LayerInfo | undefined {
@@ -222,13 +232,24 @@ class Documents {
   }
 
   /** Opens a file in a new tab (`size`: the size to render an SVG at). */
+  /** Files being opened, by path: opening one twice quickly gives one tab. */
+  #opening = new Map<string, Promise<void>>();
+
   async openPath(path: string, size?: [number, number]) {
-    const name = baseName(path);
     const existing = this.list.find((d) => d.path === path);
     if (existing) {
       this.active = existing;
       return;
     }
+    const pending = this.#opening.get(path);
+    if (pending) return pending;
+    const load = this.#load(path, size).finally(() => this.#opening.delete(path));
+    this.#opening.set(path, load);
+    return load;
+  }
+
+  async #load(path: string, size?: [number, number]) {
+    const name = baseName(path);
     this.busy = `Opening ${name}…`;
     try {
       await loadCore();
@@ -274,8 +295,11 @@ class Documents {
     if (i < 0) return;
     this.list = this.list.filter((d) => d !== doc);
     if (this.active === doc) this.active = this.list[Math.min(i, this.list.length - 1)];
-    onClose.forEach((f) => f(doc));
-    doc.core.free();
+    try {
+      onClose.forEach((f) => f(doc));
+    } finally {
+      doc.core.free();
+    }
   }
 }
 

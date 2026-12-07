@@ -92,7 +92,7 @@ async function withPages(
     return opts;
   } finally {
     documents.busy = "";
-    void invoke("pdf_close", { session: info.session });
+    invoke("pdf_close", { session: info.session }).catch(() => {});
   }
 }
 

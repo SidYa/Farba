@@ -78,6 +78,10 @@ impl<'a> Rd<'a> {
         Some(out)
     }
     fn item(&mut self, depth: u32) -> Option<Item> {
+        // Nested lists recurse here without passing through `descriptor`.
+        if depth > 32 {
+            return None;
+        }
         let ty: [u8; 4] = self.take(4)?.try_into().ok()?;
         Some(match &ty {
             b"TEXT" => Item::Text(self.unicode()?),
@@ -336,7 +340,13 @@ impl EdParser<'_> {
                 Some(match w {
                     "true" => Ed::Bool(true),
                     "false" => Ed::Bool(false),
-                    _ => Ed::Num(w.parse().unwrap_or(0.0)),
+                    // "nan" / "inf" parse as floats too: never let them reach the layout.
+                    _ => Ed::Num(
+                        w.parse()
+                            .ok()
+                            .filter(|v: &f64| v.is_finite())
+                            .unwrap_or(0.0),
+                    ),
                 })
             }
         }
@@ -421,7 +431,13 @@ pub fn text_spec(tysh: &[u8], resolve: FontResolver) -> Option<String> {
     let t: Vec<f64> = (0..6).map(|_| r.f64()).collect::<Option<_>>()?;
     let (xx, xy, yx, yy) = (t[0], t[1], t[2], t[3]);
     // Only unrotated, unskewed text with the same scale on both axes.
-    if xy.abs() > 1e-6 || yx.abs() > 1e-6 || xx <= 0.0 || (xx - yy).abs() > 1e-3 * xx.abs() {
+    // (Written so that NaN fails as well.)
+    if !(xy.abs() <= 1e-6
+        && yx.abs() <= 1e-6
+        && xx > 0.0
+        && xx.is_finite()
+        && (xx - yy).abs() <= 1e-3 * xx)
+    {
         return None;
     }
     let scale = yy;
@@ -462,11 +478,11 @@ pub fn text_spec(tysh: &[u8], resolve: FontResolver) -> Option<String> {
             .path(&["StyleSheet", "StyleSheetData"])
             .cloned()
             .unwrap_or(Ed::Dict(Vec::new()));
-        let end = (pos + n).min(len16);
+        let end = pos.saturating_add(n).min(len16);
         if end > pos {
             styled.push((pos, end, style(&data, fonts, scale, resolve)));
         }
-        pos += n;
+        pos = pos.saturating_add(n);
     }
     // The layer-wide style: the first run (filled with defaults).
     let first = styled.first().map(|s| s.2.clone()).unwrap_or_default();
@@ -568,6 +584,16 @@ pub fn text_spec(tysh: &[u8], resolve: FontResolver) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deeply nested descriptor lists are refused instead of overflowing the stack.
+    #[test]
+    fn nested_lists_are_bounded() {
+        let mut d = Vec::new();
+        for _ in 0..100_000 {
+            d.extend_from_slice(b"VlLs\0\0\0\x01");
+        }
+        assert!(Rd { d: &d, p: 0 }.item(0).is_none());
+    }
 
     #[test]
     fn engine_data_parses() {

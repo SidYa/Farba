@@ -13,8 +13,6 @@ use image::ImageEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use pdfium_render::prelude::*;
 
-use crate::stack::MAX_SIDE;
-
 #[derive(Debug)]
 pub enum OpenError {
     /// The file is protected and no password was given.
@@ -132,7 +130,7 @@ impl PdfReader {
         height: u32,
         white: bool,
     ) -> Result<Vec<u8>, String> {
-        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        if !crate::stack::size_ok(width, height) {
             return Err(format!("Unsupported page size {width} x {height}"));
         }
         let doc = pdfium()?

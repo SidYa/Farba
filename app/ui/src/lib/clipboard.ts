@@ -5,11 +5,16 @@
 import { documents, errorText, type Doc } from "./documents.svelte";
 import { invokeShared, sendShared } from "./ipc/shared";
 import { notify } from "./notify.svelte";
-import { wasmBytes } from "./wasm/core";
+import { copyOut } from "./wasm/core";
+
+/** A copy is on its way to the clipboard: another one meanwhile (a held Ctrl+C) is
+ *  ignored, as it would replace the core's output buffer the first one still reads. */
+let copying = false;
 
 export async function copyLayer(doc: Doc, cut: boolean) {
   const l = doc.activeLayer;
-  if (!l) return;
+  if (!l || copying) return;
+  copying = true;
   try {
     const r = doc.core.copy_pixels(l.id);
     if (!r) {
@@ -18,19 +23,24 @@ export async function copyLayer(doc: Doc, cut: boolean) {
     }
     const [ptr, , , width, height] = r as unknown as number[];
     const len = width! * height! * 4;
+    let held = true;
+    const fill = (dst: Uint8Array) => {
+      held = false;
+      copyOut(doc.core, ptr!, len, dst);
+    };
     try {
-      await sendShared(len, (dst) => dst.set(wasmBytes(ptr!, len)), "clipboard_set_image", {
-        width,
-        height,
-      });
+      await sendShared(len, fill, "clipboard_set_image", { width, height });
     } finally {
-      doc.core.free_pixels();
+      // Not filled (the buffer could not be lent): free the pixels here.
+      if (held && documents.list.includes(doc)) doc.core.free_pixels();
     }
   } catch (e) {
     notify(`Could not copy: ${errorText(e)}`, "error");
     return;
+  } finally {
+    copying = false;
   }
-  if (cut) doc.run((c) => c.clear_layer(l.id, "Cut"));
+  if (cut && documents.list.includes(doc)) doc.run((c) => c.clear_layer(l.id, "Cut"));
 }
 
 async function readClipboard() {

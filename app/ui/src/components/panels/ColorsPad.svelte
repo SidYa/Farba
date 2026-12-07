@@ -35,13 +35,15 @@
   }
 
   function checker(ctx: CanvasRenderingContext2D, r: Rect) {
+    const a = css("--check-a");
+    const b = css("--check-b");
     ctx.save();
     ctx.beginPath();
     ctx.rect(r.x, r.y, r.w, r.h);
     ctx.clip();
     for (let y = 0; y < r.h; y += 8)
       for (let x = 0; x < r.w; x += 8) {
-        ctx.fillStyle = (x + y) % 16 === 0 ? css("--check-a") : css("--check-b");
+        ctx.fillStyle = (x + y) % 16 === 0 ? a : b;
         ctx.fillRect(r.x + x, r.y + y, 8, 8);
       }
     ctx.restore();
@@ -52,9 +54,10 @@
     ctx.fillStyle = toCss(c);
     ctx.fillRect(r.x, r.y, r.w, r.h);
     ctx.lineWidth = 1;
-    ctx.strokeStyle = "#ffffff";
+    // White inside, black outside (Pinta-plus), so the frame shows on any colour.
+    ctx.strokeStyle = css("--color-marker-inner");
     ctx.strokeRect(r.x + 1.5, r.y + 1.5, r.w - 3, r.h - 3);
-    ctx.strokeStyle = "#000000";
+    ctx.strokeStyle = css("--color-marker-outer");
     ctx.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
   }
 

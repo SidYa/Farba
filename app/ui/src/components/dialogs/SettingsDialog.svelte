@@ -70,10 +70,8 @@
     ["dark", "Dark", "dark_mode"],
   ];
 
-  /** A theme colour (CSS variable) as `#rrggbb` (the defaults of the colour buttons). */
+  /** A theme colour (CSS variable) as `#rrggbb`. */
   function themeHex(name: string): string {
-    void theme.effective;
-    void prefs.canvasBack;
     return (
       "#" +
       cssColor(name)
@@ -85,6 +83,23 @@
         .join("")
     );
   }
+
+  /** The theme's colours shown by the colour buttons while no own colour is set. */
+  const readThemeColors = () => ({
+    canvas: themeHex("--bg-canvas"),
+    checkA: themeHex("--check-a"),
+    checkB: themeHex("--check-b"),
+  });
+  let themeColors = $state(readThemeColors());
+  // Read again after a theme change or "Theme color": on the next frame, because App
+  // applies them in its own effect, after this dialog has rendered (reading them during
+  // the render gave the previous colours).
+  $effect(() => {
+    void theme.effective;
+    void prefs.canvasBack;
+    const f = requestAnimationFrame(() => (themeColors = readThemeColors()));
+    return () => cancelAnimationFrame(f);
+  });
 
   function setUndo(megabytes: number, steps: number) {
     prefs.set("undo", { megabytes, steps });
@@ -237,7 +252,7 @@
               class="color"
               type="color"
               title="Background around the image"
-              value={prefs.canvasBack ?? themeHex("--bg-canvas")}
+              value={prefs.canvasBack ?? themeColors.canvas}
               oninput={(e) => prefs.set("canvasBack", e.currentTarget.value)}
             />
             <button
@@ -295,21 +310,21 @@
                 class="color"
                 type="color"
                 title="Background"
-                value={canvasPrefs.dotsBack ?? themeHex("--check-a")}
+                value={canvasPrefs.dotsBack ?? themeColors.checkA}
                 oninput={(e) =>
                   canvasPrefs.setDots(
                     e.currentTarget.value,
-                    canvasPrefs.dotsFore ?? themeHex("--check-b"),
+                    canvasPrefs.dotsFore ?? themeColors.checkB,
                   )}
               />
               <input
                 class="color"
                 type="color"
                 title="Dots"
-                value={canvasPrefs.dotsFore ?? themeHex("--check-b")}
+                value={canvasPrefs.dotsFore ?? themeColors.checkB}
                 oninput={(e) =>
                   canvasPrefs.setDots(
-                    canvasPrefs.dotsBack ?? themeHex("--check-a"),
+                    canvasPrefs.dotsBack ?? themeColors.checkA,
                     e.currentTarget.value,
                   )}
               />

@@ -48,7 +48,6 @@ pub struct LayerChange {
     pub tiles: Option<Vec<u32>>,
 }
 
-/// A transform tool at work: the pixels being transformed ("float") and where they were.
 /// Text being edited: the layer and the document before the first change (the edit is one
 /// undo step).
 struct TextSession {
@@ -56,6 +55,7 @@ struct TextSession {
     before: State,
 }
 
+/// A transform tool at work: the pixels being transformed ("float") and where they were.
 struct TransformSession {
     layer: u32,
     before: State,
@@ -159,7 +159,6 @@ pub enum ResizeLayers {
     All,
 }
 
-/// Whether two surfaces hold the same pixels (same size and shared tiles).
 /// The size of a `layer`-sized layer after scaling an `image` to `to` (Scale Image).
 pub fn scaled_layer_size(layer: (u32, u32), image: (u32, u32), to: (u32, u32)) -> (u32, u32) {
     let sx = to.0 as f64 / image.0 as f64;
@@ -170,6 +169,7 @@ pub fn scaled_layer_size(layer: (u32, u32), image: (u32, u32), to: (u32, u32)) -
     )
 }
 
+/// Whether two surfaces hold the same pixels (same size and shared tiles).
 fn same_pixels(a: &Surface, b: &Surface) -> bool {
     (a.width(), a.height()) == (b.width(), b.height()) && a.diff_tiles(b).is_empty()
 }
@@ -856,6 +856,8 @@ impl Document {
         mode: SelectMode,
         feather: f32,
     ) -> Result<()> {
+        // Sample the recorded pixels, not a preview that the edit below would drop.
+        self.settle();
         let (ox, oy, w, h, rgba) = if merged {
             let (w, h) = (self.width, self.height);
             (0, 0, w, h, self.composite().to_rgba())
@@ -993,6 +995,8 @@ impl Document {
         opacity: f32,
         similar: Option<(&ColorMatch, bool)>,
     ) -> Result<()> {
+        // Sample the recorded pixels, not a preview that the edit below would drop.
+        self.settle();
         let i = self.active_index();
         let (lx, ly) = (self.layers[i].x, self.layers[i].y);
         // Colour region in its own coordinates (origin, size, coverage).
@@ -1248,8 +1252,8 @@ impl Document {
         if let Some(s) = &self.transform {
             return Ok((s.pos.0, s.pos.1, s.float.width(), s.float.height()));
         }
-        self.end_stroke();
-        self.filter_cancel();
+        // Also ends text editing, so its undo step is recorded before this one.
+        self.settle();
         let i = self.active_index();
         if self.layers[i].lock_position {
             return err("The layer's position and size are locked");
@@ -1570,6 +1574,8 @@ impl Document {
         if (width, height) == (self.width, self.height) {
             return Ok(());
         }
+        // Scale the recorded pixels, not a preview that the edit below would drop.
+        self.settle();
         let image = (self.width, self.height);
         let layers = self
             .layers
@@ -1865,8 +1871,10 @@ impl Document {
     /// [`filter_original`](Self::filter_original) and is shown with
     /// [`filter_show`](Self::filter_show).
     pub fn filter_begin(&mut self) -> u32 {
-        self.end_stroke();
         if self.filter.is_none() {
+            // A stroke, transform or text edit in progress ends first: the session's
+            // `before` must be a recorded state (a lifted transform layer is not).
+            self.settle();
             self.filter_serial += 1;
             self.filter = Some(FilterSession {
                 layer: self.active,
@@ -2773,6 +2781,31 @@ mod tests {
             .unwrap();
         d.text_commit("Edit Text");
         assert_eq!(d.layer(id).unwrap().name, "Title");
+    }
+
+    #[test]
+    fn a_filter_or_transform_ends_text_editing_first() {
+        // The text's undo step must come before the filter's, not after it.
+        let mut d = Document::new(100, 100, WHITE);
+        d.text_begin(None, 10, 20).unwrap();
+        d.text_update("{\"text\":\"H\"}".into(), red(5, 8), 10, 20, "H")
+            .unwrap();
+        d.set_active(1).unwrap();
+        d.filter_preview(Filter::Invert);
+        assert_eq!(d.text_editing(), None);
+        d.filter_commit("Invert");
+        assert_eq!(d.undo_label(), Some("Invert"));
+        assert!(d.undo());
+        assert_eq!(d.undo_label(), Some("Text"));
+        assert!(d.undo());
+        assert_eq!(d.layers().len(), 1);
+
+        d.text_begin(None, 10, 20).unwrap();
+        d.text_update("{\"text\":\"H\"}".into(), red(5, 8), 10, 20, "H")
+            .unwrap();
+        d.transform_begin().unwrap();
+        assert_eq!(d.text_editing(), None);
+        assert_eq!(d.undo_label(), Some("Text"));
     }
 
     #[test]

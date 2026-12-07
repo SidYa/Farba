@@ -16,6 +16,7 @@ use std::path::Path;
 
 use farba_text::{Justify, Span, SpanStyle, TextSpec};
 
+use crate::psd::{linear_to_srgb, to8};
 use crate::psd_text::FontResolver;
 use crate::stack::{MAX_BYTES, MAX_SIDE, Stack, StackLayer};
 
@@ -176,18 +177,6 @@ fn precision(version: u32, p: u32) -> R<(Comp, bool)> {
     })
 }
 
-fn linear_to_srgb(v: f32) -> f32 {
-    if v <= 0.003_130_8 {
-        v * 12.92
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-fn to8(v: f32) -> u8 {
-    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-}
-
 /// Decodes one RLE tile (every byte plane separately) into interleaved pixels.
 fn unrle(src: &[u8], out: &mut [u8], bpp: usize) -> R<()> {
     let n = out.len() / bpp;
@@ -246,13 +235,20 @@ struct Ctx<'a> {
     colormap: Vec<u8>,
 }
 
-/// Reads a hierarchy (first level) into raw interleaved pixels `w * h * bpp`.
-fn hierarchy(c: &Ctx, ptr: usize) -> R<(usize, usize, usize, Vec<u8>)> {
+/// Reads a hierarchy (first level) into raw interleaved pixels `w * h * bpp`. The size must
+/// be `size` and a pixel at least `min_bpp` bytes (checked before anything is allocated).
+fn hierarchy(c: &Ctx, ptr: usize, size: (usize, usize), min_bpp: usize) -> R<(usize, Vec<u8>)> {
     let mut h = Cur::at(c.d, ptr, c.wide);
     let w = h.u32()? as usize;
     let ht = h.u32()? as usize;
     let bpp = h.u32()? as usize;
-    if w == 0 || ht == 0 || w > MAX_SIDE as usize || ht > MAX_SIDE as usize || bpp == 0 || bpp > 32
+    if w == 0
+        || ht == 0
+        || w > MAX_SIDE as usize
+        || ht > MAX_SIDE as usize
+        || (w, ht) != size
+        || bpp < min_bpp.max(1)
+        || bpp > 32
     {
         return Err(DAMAGED.into());
     }
@@ -306,7 +302,19 @@ fn hierarchy(c: &Ctx, ptr: usize) -> R<(usize, usize, usize, Vec<u8>)> {
             out[dst..dst + tw * bpp].copy_from_slice(&t[y * tw * bpp..(y + 1) * tw * bpp]);
         }
     }
-    Ok((w, ht, bpp, out))
+    Ok((bpp, out))
+}
+
+/// The smallest pixel size (bytes) of a layer type: what [`to_rgba`] reads.
+fn min_bpp(ty: u32, comp: Comp) -> usize {
+    match ty {
+        0 => 3 * comp.bytes(),
+        1 => 4 * comp.bytes(),
+        2 => comp.bytes(),
+        3 => 2 * comp.bytes(),
+        5 => 2,
+        _ => 1,
+    }
 }
 
 /// Raw pixels of a layer type to straight RGBA8.
@@ -430,9 +438,10 @@ fn layer(c: &Ctx, ptr: usize) -> R<Layer> {
     for (ty, p) in r.props()? {
         match ty {
             5 => l.floating = true,
-            6 => l.opacity = be32(p, 0) as f32 / 255.0,
+            6 => l.opacity = (be32(p, 0) as f32 / 255.0).min(1.0),
             33 if p.len() >= 4 => {
-                l.opacity = f32::from_be_bytes(p[..4].try_into().unwrap()).clamp(0.0, 1.0)
+                let v = f32::from_be_bytes(p[..4].try_into().unwrap());
+                l.opacity = if v.is_nan() { 1.0 } else { v.clamp(0.0, 1.0) };
             }
             7 => l.mode = be32(p, 0),
             8 => l.visible = be32(p, 0) != 0,
@@ -481,19 +490,23 @@ fn parasite(p: &[u8], name: &str) -> Option<String> {
     None
 }
 
-/// The layer mask (a channel) as 8-bit coverage, or `None`.
-fn mask(c: &Ctx, ptr: usize) -> R<Option<Vec<u8>>> {
+/// The layer mask (a channel) as 8-bit coverage, or `None` (also when its size differs
+/// from the layer's `size`).
+fn mask(c: &Ctx, ptr: usize, size: (usize, usize)) -> R<Option<Vec<u8>>> {
     if ptr == 0 {
         return Ok(None);
     }
     let mut r = Cur::at(c.d, ptr, c.wide);
-    r.u32()?;
-    r.u32()?;
+    let w = r.u32()? as usize;
+    let ht = r.u32()? as usize;
+    if (w, ht) != size {
+        return Ok(None);
+    }
     r.string()?;
     r.props()?;
     let h = r.ptr()?;
-    let (w, ht, bpp, raw) = hierarchy(c, h)?;
     let cb = c.comp.bytes();
+    let (bpp, raw) = hierarchy(c, h, size, cb)?;
     Ok(Some(
         (0..w * ht)
             .map(|i| to8(c.comp.read(&raw[i * bpp..i * bpp + cb])))
@@ -519,6 +532,8 @@ fn sexpr(s: &str) -> Vec<Sx> {
                     *i += 1;
                     out.push(Sx::List(parse(b, i, depth + 1)));
                 }
+                // Nested too deeply: drop the bracket (the atom branch would not advance).
+                '(' => *i += 1,
                 ')' => {
                     *i += 1;
                     return out;
@@ -765,10 +780,15 @@ fn text_spec(src: &str, res: f32, resolve: FontResolver) -> Option<String> {
     let mut unit_ok = true;
     for it in &items {
         let Sx::List(v) = it else { continue };
-        let (Some(Sx::Atom(key)), rest) = (v.first(), &v[1..]) else {
+        // (An empty list "()" has no key.)
+        let Some((Sx::Atom(key), rest)) = v.split_first() else {
             continue;
         };
-        let num = || sx_text(rest).and_then(|s| s.parse::<f32>().ok());
+        let num = || {
+            sx_text(rest)
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+        };
         match key.as_str() {
             "text" => text = sx_text(rest).map(|s| (s.to_string(), None)),
             "markup" => {
@@ -828,8 +848,9 @@ fn text_spec(src: &str, res: f32, resolve: FontResolver) -> Option<String> {
             "color" => {
                 // (color (color-rgb r g b)) or (color (color-rgba r g b a)), 0..1.
                 if let Some(Sx::List(c)) = rest.first() {
-                    let n: Vec<f32> = c[1..]
+                    let n: Vec<f32> = c
                         .iter()
+                        .skip(1)
                         .filter_map(|x| match x {
                             Sx::Atom(a) => a.parse().ok(),
                             _ => None,
@@ -938,11 +959,13 @@ pub fn read_bytes(d: &[u8], resolve: FontResolver) -> R<(Stack, Vec<u8>)> {
             continue;
         }
         let (mut opacity, mut visible) = (l.opacity, l.visible);
-        for k in 1..l.path.len() {
-            if let Some(&(o, v)) = group_props.get(&l.path[..k]) {
-                opacity *= o;
-                visible &= v;
-            }
+        // The nearest enclosing group's values already include its own parents.
+        if let Some(&(o, v)) = (1..l.path.len())
+            .rev()
+            .find_map(|k| group_props.get(&l.path[..k]))
+        {
+            opacity *= o;
+            visible &= v;
         }
         if let Some(m) = mode_name(l.mode) {
             notes_modes.insert(m.to_string());
@@ -955,18 +978,19 @@ pub fn read_bytes(d: &[u8], resolve: FontResolver) -> R<(Stack, Vec<u8>)> {
         if l.w == 0 || l.h == 0 {
             continue;
         }
-        let (w, h, bpp, raw) = hierarchy(&ctx, l.hierarchy)?;
-        if (w, h) != (l.w, l.h) {
+        let (w, h) = (l.w, l.h);
+        if w > MAX_SIDE as usize || h > MAX_SIDE as usize {
             return Err(DAMAGED.into());
         }
         total += w * h * 4;
         if total > MAX_BYTES {
             return Err("The image is too large to open".into());
         }
+        let (bpp, raw) = hierarchy(&ctx, l.hierarchy, (w, h), min_bpp(l.ty, ctx.comp))?;
         let mut rgba = to_rgba(&ctx, l.ty, &raw, w * h, bpp);
+        drop(raw);
         if l.apply_mask
-            && let Some(m) = mask(&ctx, l.mask)?
-            && m.len() == w * h
+            && let Some(m) = mask(&ctx, l.mask, (w, h))?
         {
             for (px, &mv) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&m) {
                 px[3] = ((px[3] as u32 * mv as u32 + 127) / 255) as u8;
@@ -1075,6 +1099,15 @@ mod tests {
         assert_eq!(s.color, [255, 0, 0, 255]);
         assert_eq!(s.justify, Justify::Center);
         assert_eq!(s.box_size, Some([200.0, 100.0]));
+    }
+
+    /// Damaged parasites end without a panic or an endless loop.
+    #[test]
+    fn hostile_text_parasites() {
+        assert!(text_spec("() (color ()) (text \"a\")", 72.0, &|_| None).is_some());
+        let deep = format!("{}x{}", "(".repeat(100), ")".repeat(100));
+        assert!(text_spec(&deep, 72.0, &|_| None).is_none());
+        assert!(text_spec("(font-size nan) (text \"a\")", 72.0, &|_| None).is_none());
     }
 
     /// The samples: GIMP's own test file (2.6) and `$FARBA_XCF` files.

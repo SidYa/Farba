@@ -18,7 +18,7 @@ import { notify } from "./notify.svelte";
 import { palette, type Rgba } from "./palette.svelte";
 import { prefs } from "./prefs.svelte";
 import { loadSetting, saveSetting } from "./settings";
-import { wasmBytes } from "./wasm/core";
+import { copyOut } from "./wasm/core";
 
 const OPEN_FILTERS = [
   {
@@ -202,12 +202,25 @@ function stem(name: string): string {
   return name.replace(/\.[^.]+$/, "");
 }
 
+/** Documents being saved: a second save meanwhile (a held Ctrl+S) is ignored. */
+const saving = new WeakSet<Doc>();
+
 /**
  * Saves `doc`: to its file, or (when `ask` or never saved) to a file chosen in a dialog.
  * JPEG asks for the quality once per document (every time with Save As). Returns false if
  * cancelled or failed.
  */
 export async function saveDocument(doc: Doc, ask: boolean): Promise<boolean> {
+  if (saving.has(doc)) return false;
+  saving.add(doc);
+  try {
+    return await writeDocument(doc, ask);
+  } finally {
+    saving.delete(doc);
+  }
+}
+
+async function writeDocument(doc: Doc, ask: boolean): Promise<boolean> {
   let path = doc.path;
   // Files Farba only opens (PSD, XCF, RAW) are saved as another file: ask, proposing .ora
   // (or .png for a single plain layer) next to the original.
@@ -260,12 +273,20 @@ export async function saveDocument(doc: Doc, ask: boolean): Promise<boolean> {
 
   documents.busy = `Saving ${name}…`;
   try {
-    if (format === "ora") await saveLayered(doc, path);
-    else if (pdf) await savePdf(doc, path, pdf);
-    else await saveFlat(doc, path, format, quality);
+    // `revision` (read once each writer has started) tells whether the image changed
+    // while the file was being written: then it stays unsaved.
+    const written =
+      format === "ora"
+        ? saveLayered(doc, path)
+        : pdf
+          ? savePdf(doc, path, pdf)
+          : saveFlat(doc, path, format, quality);
+    const revision = doc.revision;
+    await written;
+    if (!documents.list.includes(doc)) return true;
     doc.path = path;
     doc.name = name;
-    doc.core.mark_saved();
+    if (doc.revision === revision) doc.core.mark_saved();
     doc.sync();
     notify(`Saved ${name}`);
     return true;
@@ -279,22 +300,25 @@ export async function saveDocument(doc: Doc, ask: boolean): Promise<boolean> {
 }
 
 async function saveFlat(doc: Doc, path: string, format: Format, quality: number) {
-  const { width, height } = doc;
+  const core = doc.core;
+  const { width, height } = core;
   const len = width * height * 4;
-  const ptr = doc.core.flatten();
-  try {
-    const bg = palette.secondary;
-    await sendShared(len, (dst) => dst.set(wasmBytes(ptr, len)), "save_image", {
-      path,
-      width,
-      height,
-      format,
-      quality,
-      background: [bg.r, bg.g, bg.b],
-    });
-  } finally {
-    doc.core.free_pixels();
-  }
+  const bg = palette.secondary;
+  // Flattened when the shared buffer is there: the core's output buffer is not kept across
+  // an await (another operation could replace it meanwhile).
+  const fill = (dst: Uint8Array) => {
+    if (core.width !== width || core.height !== height)
+      throw new Error("The image size changed while saving");
+    copyOut(core, core.flatten(), len, dst);
+  };
+  await sendShared(len, fill, "save_image", {
+    path,
+    width,
+    height,
+    format,
+    quality,
+    background: [bg.r, bg.g, bg.b],
+  });
 }
 
 /** Closes a tab, asking to save unsaved changes first. Returns false if cancelled. */
