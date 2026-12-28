@@ -85,6 +85,14 @@
 
   function onListMove(e: PointerEvent) {
     if (!drag) return;
+    // The button was released outside the list (before the drag was captured): no drag
+    // is left, or a later click anywhere in the list would reorder the layers.
+    if (!(e.buttons & 1)) {
+      drag = undefined;
+      dragging = [];
+      drop = undefined;
+      return;
+    }
     if (!drag.active) {
       if (Math.abs(e.clientY - drag.y) < DRAG_THRESHOLD) return;
       drag.active = true;

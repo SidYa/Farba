@@ -105,6 +105,14 @@ function nearestIndex(line: LineLayout, x: number): number {
 }
 
 /** Word boundary search (Ctrl+arrows, Ctrl+Backspace). */
+/** The caret one character before / after `from`: a surrogate pair (emoji) is one step. */
+function charEdge(text: string, from: number, dir: 1 | -1): number {
+  const high = (i: number) => (text.charCodeAt(i) & 0xfc00) === 0xd800;
+  const low = (i: number) => (text.charCodeAt(i) & 0xfc00) === 0xdc00;
+  if (dir < 0) return from - (from >= 2 && low(from - 1) && high(from - 2) ? 2 : 1);
+  return from + (from + 1 < text.length && high(from) && low(from + 1) ? 2 : 1);
+}
+
 function wordEdge(text: string, from: number, dir: 1 | -1): number {
   let i = from;
   const isWord = (c: string | undefined) => !!c && /[\p{L}\p{N}_]/u.test(c);
@@ -408,10 +416,22 @@ class TextTool {
         this.finish();
         return true;
       case "ArrowLeft":
-        move(!ev.shiftKey && a !== b ? a : ctrl ? wordEdge(text, e.caret, -1) : e.caret - 1);
+        move(
+          !ev.shiftKey && a !== b
+            ? a
+            : ctrl
+              ? wordEdge(text, e.caret, -1)
+              : charEdge(text, e.caret, -1),
+        );
         return true;
       case "ArrowRight":
-        move(!ev.shiftKey && a !== b ? b : ctrl ? wordEdge(text, e.caret, 1) : e.caret + 1);
+        move(
+          !ev.shiftKey && a !== b
+            ? b
+            : ctrl
+              ? wordEdge(text, e.caret, 1)
+              : charEdge(text, e.caret, 1),
+        );
         return true;
       case "ArrowUp":
       case "ArrowDown": {
@@ -429,12 +449,19 @@ class TextTool {
         move(ctrl ? text.length : (line()?.end ?? text.length));
         return true;
       case "Backspace":
-        if (a === b) this.set({ anchor: ctrl ? wordEdge(text, a, -1) : Math.max(0, a - 1) }, false);
+        if (a === b)
+          this.set(
+            { anchor: ctrl ? wordEdge(text, a, -1) : Math.max(0, charEdge(text, a, -1)) },
+            false,
+          );
         this.replace("");
         return true;
       case "Delete":
         if (a === b)
-          this.set({ anchor: ctrl ? wordEdge(text, a, 1) : Math.min(text.length, a + 1) }, false);
+          this.set(
+            { anchor: ctrl ? wordEdge(text, a, 1) : Math.min(text.length, charEdge(text, a, 1)) },
+            false,
+          );
         this.replace("");
         return true;
       case "Enter":

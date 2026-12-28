@@ -505,8 +505,25 @@ fn changed_tiles(
                     let mut q = [out[i], out[i + 1], out[i + 2], out[i + 3]];
                     if let Some(m) = mask {
                         let k = m.get(pos.0 as i64 + lx as i64, pos.1 as i64 + ly as i64) as u32;
-                        for c in 0..4 {
-                            q[c] = ((p[c] as u32 * (255 - k) + q[c] as u32 * k + 127) / 255) as u8;
+                        if p[3] == q[3] {
+                            for c in 0..3 {
+                                q[c] =
+                                    ((p[c] as u32 * (255 - k) + q[c] as u32 * k + 127) / 255) as u8;
+                            }
+                        } else {
+                            // The effect changed the alpha (a blur spreading into
+                            // transparency): the colours are weighted by their alpha, or
+                            // the hidden colour of a transparent pixel would darken the mix.
+                            let wp = p[3] as u32 * (255 - k);
+                            let wq = q[3] as u32 * k;
+                            let sum = wp + wq;
+                            for c in 0..3 {
+                                let mixed = p[c] as u32 * wp + q[c] as u32 * wq + sum / 2;
+                                if let Some(v) = mixed.checked_div(sum) {
+                                    q[c] = v as u8;
+                                }
+                            }
+                            q[3] = ((sum + 127) / 255) as u8;
                         }
                     }
                     // The colour of a pixel that stays fully transparent is invisible: leave

@@ -143,6 +143,8 @@ export async function openPdf(path: string) {
 /** Layers > Import from File (or a drop on the canvas) of a PDF: pages become layers. */
 export async function importPdfLayers(doc: Doc, path: string) {
   await withPages(path, true, (_o, page, img) => {
+    // The tab was closed while the pages were being rendered.
+    if (!documents.list.includes(doc)) return;
     const x = Math.round((doc.width - img.width) / 2);
     const y = Math.round((doc.height - img.height) / 2);
     doc.run((c) =>

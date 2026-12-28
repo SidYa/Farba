@@ -303,6 +303,9 @@ class SelectTools {
   key(e: KeyboardEvent): boolean {
     if (this.drag) {
       const down = e.type === "keydown";
+      // Not the auto-repeat of a key held since before the press: there it chose the
+      // mode (add / subtract), and must not turn into "square" / "from the centre".
+      if ((e.key === "Shift" || e.key === "Control") && e.repeat) return true;
       if (e.key === "Shift") this.drag.square = down;
       else if (e.key === "Control") this.drag.center = down;
       else if (e.key === "Escape" && down) {

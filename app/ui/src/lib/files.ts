@@ -113,15 +113,18 @@ export function rememberTabs() {
 export async function reopenTabs() {
   try {
     if (!prefs.reopenTabs) return;
-    const saved = loadSetting<{ paths: string[]; active?: string }>("open-tabs", { paths: [] });
-    for (const path of saved.paths) {
+    const saved = loadSetting<{ paths: string[]; active?: string } | null>("open-tabs", null);
+    // (A damaged setting must not stop the startup.)
+    const paths = Array.isArray(saved?.paths) ? saved.paths : [];
+    for (const path of paths) {
+      if (typeof path !== "string") continue;
       try {
         await documents.openPath(path);
       } catch {
         // moved or deleted since
       }
     }
-    const active = documents.list.find((d) => d.path === saved.active);
+    const active = documents.list.find((d) => d.path === saved?.active);
     if (active) documents.active = active;
   } finally {
     tabsRestored = true;
@@ -177,6 +180,8 @@ export async function importLayers(doc: Doc, paths: string[]) {
     try {
       const img = await decodeFile(path, false, size);
       try {
+        // The tab was closed while the file was being read.
+        if (!documents.list.includes(doc)) return;
         const x = Math.round((doc.width - img.width) / 2);
         const y = Math.round((doc.height - img.height) / 2);
         doc.run((c) =>
@@ -323,7 +328,9 @@ async function saveFlat(doc: Doc, path: string, format: Format, quality: number)
 
 /** Closes a tab, asking to save unsaved changes first. Returns false if cancelled. */
 export async function closeDocument(doc: Doc): Promise<boolean> {
-  if (doc.dirty) {
+  // Again while it is unsaved: an edit made while the file was being written leaves the
+  // image changed after a successful save, and closing then would lose that edit.
+  while (documents.list.includes(doc) && doc.dirty) {
     documents.active = doc;
     const r = await choose({
       title: "Unsaved changes",
@@ -335,7 +342,8 @@ export async function closeDocument(doc: Doc): Promise<boolean> {
       ],
     });
     if (!r || r.value === "cancel") return false;
-    if (r.value === "save" && !(await saveDocument(doc, false))) return false;
+    if (r.value !== "save") break;
+    if (!(await saveDocument(doc, false))) return false;
   }
   documents.close(doc);
   return true;

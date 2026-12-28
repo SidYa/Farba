@@ -154,9 +154,11 @@ pub fn open_sized(path: &Path, size: Option<(u32, u32)>) -> Result<Decoded, Stri
 
 /// PNG / JPEG / WebP through the `image` crate, with the EXIF orientation.
 fn open_image(path: &Path) -> image::ImageResult<Decoded> {
-    let mut decoder = ImageReader::open(path)?
-        .with_guessed_format()?
-        .into_decoder()?;
+    // Farba's own size limit applies below, not the `image` crate's default of 512 MB
+    // (which refused images above ~134 MP).
+    let mut reader = ImageReader::open(path)?.with_guessed_format()?;
+    reader.no_limits();
+    let mut decoder = reader.into_decoder()?;
     let orientation = decoder.orientation().map(|o| o.to_exif()).unwrap_or(1);
     let (w, h) = decoder.dimensions();
     if !crate::stack::size_ok(w, h) {

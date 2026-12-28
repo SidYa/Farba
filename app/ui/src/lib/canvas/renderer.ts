@@ -260,9 +260,9 @@ export interface Theme {
 
 export class Renderer {
   readonly gl: WebGL2RenderingContext;
-  private prog: WebGLProgram;
+  private prog!: WebGLProgram;
   private u: Record<string, WebGLUniformLocation | null> = {};
-  private antsProg: WebGLProgram;
+  private antsProg!: WebGLProgram;
   private antsU: Record<string, WebGLUniformLocation | null> = {};
   theme: Theme = {
     background: [0.2, 0.2, 0.2],
@@ -283,6 +283,20 @@ export class Renderer {
     });
     if (!gl) throw new Error("WebGL2 is not available");
     this.gl = gl;
+    this.setup();
+  }
+
+  /**
+   * After the WebGL context was lost and restored (a driver reset, the GPU process
+   * restarted): everything in it is gone, so the programs are built again. The caller
+   * drops its images (they are dead too) and creates new ones.
+   */
+  restore() {
+    this.setup();
+  }
+
+  private setup() {
+    const gl = this.gl;
     this.prog = link(gl, VS, FS);
     this.antsProg = link(gl, VS, ANTS_FS);
     for (const n of [

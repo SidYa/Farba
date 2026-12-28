@@ -163,7 +163,9 @@ export function applyStyle(spec: TextSpec, start: number, end: number, patch: Sp
 export function nameFromText(text: string): string {
   const line = text.split("\n").find((l) => l.trim()) ?? "";
   const t = line.trim();
-  return t.length > 30 ? `${t.slice(0, 30)}…` : t;
+  // By characters, not UTF-16 units: a cut must not split an emoji.
+  const chars = Array.from(t);
+  return chars.length > 30 ? `${chars.slice(0, 30).join("")}…` : t;
 }
 
 export function parseSpec(json: string | undefined, fallback: TextSpec): TextSpec {

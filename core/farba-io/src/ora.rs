@@ -42,6 +42,9 @@ fn xml_escape(s: &str) -> String {
             '\n' => out.push_str("&#10;"),
             '\r' => out.push_str("&#13;"),
             '\t' => out.push_str("&#9;"),
+            // Not allowed in XML 1.0 at all (a layer name from a PSD / XCF can hold them):
+            // the file could not be read back.
+            '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {}
             c => out.push(c),
         }
     }
@@ -305,6 +308,8 @@ fn int(n: roxmltree::Node, name: &str) -> i32 {
 fn opacity(n: roxmltree::Node) -> f32 {
     attr(n, "opacity")
         .and_then(|v| v.trim().parse::<f32>().ok())
+        // "nan" parses, and NaN survives a clamp.
+        .filter(|v| v.is_finite())
         .map_or(1.0, |v| v.clamp(0.0, 1.0))
 }
 
@@ -359,7 +364,13 @@ fn walk(
                         .split_whitespace()
                         .filter_map(|s| s.parse().ok())
                         .collect();
-                    <[f64; 9]>::try_from(v).ok()
+                    // Only a usable matrix: finite and invertible.
+                    <[f64; 9]>::try_from(v).ok().filter(|m| {
+                        let det = m[0] * (m[4] * m[8] - m[5] * m[7])
+                            - m[1] * (m[3] * m[8] - m[5] * m[6])
+                            + m[2] * (m[3] * m[7] - m[4] * m[6]);
+                        m.iter().all(|v| v.is_finite()) && det.is_finite() && det != 0.0
+                    })
                 });
                 out.push(Found {
                     layer: StackLayer {
@@ -389,14 +400,20 @@ fn walk(
 }
 
 fn read_entry<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<Vec<u8>, String> {
-    let mut f = zip
+    let f = zip
         .by_name(name.trim_start_matches('/'))
         .map_err(|_| format!("{name} is missing from the file"))?;
     if f.size() > MAX_BYTES as u64 {
         return Err(format!("{name} is too large"));
     }
-    let mut buf = Vec::with_capacity(f.size() as usize);
-    f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    // The declared size is only a claim: reserve a modest part and stop at the limit.
+    let mut buf = Vec::with_capacity((f.size() as usize).min(64 << 20));
+    f.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > MAX_BYTES {
+        return Err(format!("{name} is too large"));
+    }
     Ok(buf)
 }
 
@@ -409,7 +426,13 @@ fn decode(bytes: &[u8], grey: bool) -> Result<(u32, u32, Vec<u8>), String> {
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return Err(format!("Unsupported layer size {w} x {h}"));
     }
-    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    // Without the `image` crate's default 512 MB limit: Farba's own limits (the side above,
+    // the total in `decoded_len`) apply, and a layer Farba saved must open again.
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    reader.no_limits();
+    let img = reader.decode().map_err(|e| e.to_string())?;
     Ok(if grey {
         (w, h, img.into_luma8().into_raw())
     } else {
@@ -420,12 +443,16 @@ fn decode(bytes: &[u8], grey: bool) -> Result<(u32, u32, Vec<u8>), String> {
 /// The bytes [`decode`] will produce for an image entry, from its header alone (0 when it
 /// cannot be read: `decode` then fails too).
 fn decoded_len(bytes: &[u8], grey: bool) -> usize {
-    let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
+    use image::ImageDecoder;
+    let decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()
-        .and_then(|r| r.into_dimensions().ok());
-    dims.map_or(0, |(w, h)| {
-        w as usize * h as usize * if grey { 1 } else { 4 }
+        .and_then(|r| r.into_decoder().ok());
+    decoder.map_or(0, |d| {
+        let (w, h) = d.dimensions();
+        let out = w as usize * h as usize * if grey { 1 } else { 4 };
+        // A 16-bit image is larger while it is decoded than the 8-bit result.
+        out.max(usize::try_from(d.total_bytes()).unwrap_or(usize::MAX))
     })
 }
 

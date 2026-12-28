@@ -22,11 +22,13 @@
   }: { initial?: { width: number; height: number } } & DialogProps<NewImageResult> = $props();
 
   const MAX = 32768;
-  const last = loadSetting<NewImageResult>("new-image", {
-    width: 1920,
-    height: 1080,
-    fill: "background",
-  });
+  const DEFAULTS: NewImageResult = { width: 1920, height: 1080, fill: "background" };
+  // (A damaged setting falls back to the defaults.)
+  const stored = loadSetting<NewImageResult | null>("new-image", DEFAULTS);
+  const last =
+    stored && Number.isFinite(stored.width) && Number.isFinite(stored.height) && stored.fill
+      ? stored
+      : DEFAULTS;
   const start = untrack(() => initial) ?? last;
   let width = $state(start.width);
   let height = $state(start.height);

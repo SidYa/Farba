@@ -249,6 +249,8 @@ fn hierarchy(c: &Ctx, ptr: usize, size: (usize, usize), min_bpp: usize) -> R<(us
         || (w, ht) != size
         || bpp < min_bpp.max(1)
         || bpp > 32
+        // The raw pixels (up to 32 bytes each), not only their RGBA8 result.
+        || w * ht * bpp > MAX_BYTES
     {
         return Err(DAMAGED.into());
     }

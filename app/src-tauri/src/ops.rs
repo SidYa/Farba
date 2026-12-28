@@ -213,7 +213,7 @@ pub async fn op_transform(
                     .get(len..len + n)
                     .ok_or("transform: buffer too short")?;
                 let (mw, mh) = (m.width as usize, m.height as usize);
-                projective::render(dense, mw, mh, 1, &Matrix(m.matrix), Interpolation::Linear)
+                projective::render_mask(dense, mw, mh, &Matrix(m.matrix))
             }
             None => None,
         };

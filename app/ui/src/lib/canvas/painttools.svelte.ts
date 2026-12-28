@@ -102,6 +102,11 @@ class PaintTools {
     this.gradient = undefined;
   }
 
+  /** Ends a brush stroke that is still held (the image or the tool changed under it). */
+  endStroke() {
+    if (this.painting) this.up();
+  }
+
   /** `doc` was closed: drop everything that refers to it (its WASM document is freed). */
   forget(doc: Doc) {
     if (this.painting === doc) {

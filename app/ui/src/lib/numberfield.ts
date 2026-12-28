@@ -64,8 +64,13 @@ export function numberField(el: HTMLInputElement, options: NumberFieldOptions) {
     if (Number.isFinite(v)) o.oninput?.(v);
   };
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Enter") commit();
-    else if (e.key === "Escape") {
+    if (e.key === "Enter") {
+      // A value out of range is corrected by the first Enter only: the dialog's OK (the
+      // form's submit on Enter) must not run with a number the user has not seen.
+      const v = parseNumber(el.value);
+      if (editing && Number.isFinite(v) && clamp(v) !== v) e.preventDefault();
+      commit();
+    } else if (e.key === "Escape") {
       editing = false;
       show();
     } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {

@@ -590,6 +590,9 @@ impl Document {
     /// Moves `ids` (keeping their relative order) so the lowest of them lands at index `to`
     /// of the list without them (0 = bottom).
     pub fn move_layers(&mut self, ids: &[u32], to: usize) -> Result<()> {
+        // First: the layers are copied below, and they must not be those of a preview in
+        // progress (a filter preview, or a layer without its lifted part).
+        self.settle();
         for &id in ids {
             self.index_of(id)?;
         }
@@ -748,7 +751,16 @@ impl Document {
     /// `(x, y, width, height, rgba)` in image coordinates, or `None` when the selection
     /// does not touch the layer.
     pub fn copy_pixels(&self, id: u32) -> Result<Option<CopiedPixels>> {
-        let l = &self.layers[self.index_of(id)?];
+        let mut l = &self.layers[self.index_of(id)?];
+        // While a transform shows this layer without its lifted part, Copy still takes
+        // the layer as it was (not a hole).
+        if let Some(s) = &self.transform
+            && s.layer == id
+            && s.mask.is_some()
+            && let Some(orig) = s.before.layers.iter().find(|l| l.id == id)
+        {
+            l = orig;
+        }
         let Some(mask) = &self.selection else {
             return Ok(Some((l.x, l.y, l.width(), l.height(), l.surface.to_rgba())));
         };
@@ -1249,7 +1261,11 @@ impl Document {
     /// layer while the transform is shown). Returns the rectangle `(x, y, w, h)` being
     /// transformed in image coordinates. Calling it again returns the same rectangle.
     pub fn transform_begin(&mut self) -> Result<(i32, i32, u32, u32)> {
-        if let Some(s) = &self.transform {
+        // Only the session of the active layer: after a switch to another layer the old
+        // one is dropped (below) and this layer starts its own.
+        if let Some(s) = &self.transform
+            && s.layer == self.active
+        {
             return Ok((s.pos.0, s.pos.1, s.float.width(), s.float.height()));
         }
         // Also ends text editing, so its undo step is recorded before this one.
@@ -1322,7 +1338,7 @@ impl Document {
             projective::render(&job.source.to_rgba(), sw, sh, 4, &job.matrix, job.interp);
         let mask = job.mask.as_ref().and_then(|mask| {
             let (w, h) = (self.width as usize, self.height as usize);
-            projective::render(&mask.to_dense(), w, h, 1, &m, Interpolation::Linear)
+            projective::render_mask(&mask.to_dense(), w, h, &m)
         });
         self.transform_commit_with(m, label, rendered, mask)
     }

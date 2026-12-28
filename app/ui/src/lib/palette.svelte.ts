@@ -51,14 +51,33 @@ function pad(list: Rgba[]): Rgba[] {
   return out;
 }
 
+/** A stored colour, or `fallback` when the setting is damaged. */
+function storedColor(key: string, fallback: Rgba): Rgba {
+  const c = loadSetting<unknown>(key, fallback);
+  return isRgba(c) ? c : fallback;
+}
+
+function isRgba(c: unknown): c is Rgba {
+  const v = c as Rgba | null;
+  return !!v && [v.r, v.g, v.b, v.a].every((n) => typeof n === "number" && Number.isFinite(n));
+}
+
+function storedRecent(): Rgba[] {
+  const list = loadSetting<unknown>("recent-colors", []);
+  return Array.isArray(list) ? list.filter(isRgba) : [];
+}
+
 // Raw state: colours are immutable values, and placeholders are compared by identity.
 class Palette {
-  primary = $state.raw<Rgba>(loadSetting("primary-color", BLACK));
-  secondary = $state.raw<Rgba>(loadSetting("secondary-color", WHITE));
-  recent = $state.raw<Rgba[]>(pad(loadSetting<Rgba[]>("recent-colors", [])));
+  primary = $state.raw<Rgba>(storedColor("primary-color", BLACK));
+  secondary = $state.raw<Rgba>(storedColor("secondary-color", WHITE));
+  recent = $state.raw<Rgba[]>(pad(storedRecent()));
 
   /** Sets a colour; `addToRecent` mirrors Pinta-plus (recents updated even if unchanged). */
   setColor(primary: boolean, color: Rgba, addToRecent = true) {
+    // The colour of an empty recents slot, once chosen, is a colour like any other (the
+    // placeholder object itself would be dropped from the saved recents).
+    if (color === PLACEHOLDER) color = { ...color };
     if (primary) this.primary = color;
     else this.secondary = color;
     if (addToRecent) this.addRecent(color);

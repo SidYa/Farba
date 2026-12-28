@@ -21,12 +21,17 @@ export async function copyLayer(doc: Doc, cut: boolean) {
       notify("The selection does not touch the active layer", "error");
       return;
     }
-    const [ptr, , , width, height] = r as unknown as number[];
+    const [, , , width, height] = r as unknown as number[];
     const len = width! * height! * 4;
     let held = true;
     const fill = (dst: Uint8Array) => {
+      // Taken again here: the core's output buffer does not survive the wait for the
+      // shared buffer (a save started meanwhile replaces it; a closed tab frees it).
+      if (!documents.list.includes(doc)) throw new Error("The image was closed");
+      const again = doc.core.copy_pixels(l.id) as unknown as number[] | undefined;
+      if (!again || again[3] !== width || again[4] !== height) throw new Error("The layer changed");
       held = false;
-      copyOut(doc.core, ptr!, len, dst);
+      copyOut(doc.core, again[0]!, len, dst);
     };
     try {
       await sendShared(len, fill, "clipboard_set_image", { width, height });
@@ -53,6 +58,8 @@ export async function paste(doc: Doc) {
   try {
     const img = await readClipboard();
     try {
+      // The tab was closed while the clipboard was being read.
+      if (!documents.list.includes(doc)) return;
       const [bx, by, bw, bh] = doc.selection ?? [0, 0, doc.width, doc.height];
       const x = bx + Math.round((bw - img.width) / 2);
       const y = by + Math.round((bh - img.height) / 2);

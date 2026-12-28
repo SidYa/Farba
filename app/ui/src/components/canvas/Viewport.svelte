@@ -435,6 +435,9 @@
     void documents.active;
     selectTools.cancel();
     paintTools.cancel();
+    // A stroke still held when the image or tool changes ends here: it would go on into
+    // its (now hidden) image with the other image's zoom and position.
+    untrack(() => paintTools.endStroke());
     moveTool.cancel();
     // A transform in progress is applied (GIMP-like: switching away keeps the result).
     if (
@@ -443,7 +446,9 @@
         !TRANSFORM_TOOLS.includes(tools.active) ||
         transformTools.session.tool !== tools.active)
     )
-      transformTools.apply();
+      // Untracked: `apply` reads tool options, and a later change of one must not run
+      // this effect again (it dropped the selection handles).
+      untrack(() => transformTools.apply());
     // So is a crop frame (Crop tool).
     if (
       cropTool.session &&
@@ -740,6 +745,19 @@
 
   onMount(() => {
     renderer = new Renderer(canvasEl);
+    // A lost WebGL context (driver reset, GPU process restart) takes every texture and
+    // program with it; the documents live in the core, so everything is uploaded again.
+    // Without this the canvas stayed black until a restart.
+    const contextLost = (e: Event) => e.preventDefault();
+    const contextRestored = () => {
+      renderer.restore();
+      gpu.clear();
+      masks.clear();
+      floatTex = undefined;
+      requestDraw();
+    };
+    canvasEl.addEventListener("webglcontextlost", contextLost);
+    canvasEl.addEventListener("webglcontextrestored", contextRestored);
     textTool.attach(textInput);
     overlay = overlayEl.getContext("2d")!;
     const ro = new ResizeObserver(() => {
@@ -792,8 +810,12 @@
         (SELECTION_TOOLS.includes(tools.active) &&
           (selectTools.busy || !isTextInput(e.target)) &&
           selectTools.key(e)) ||
-        (transformTools.session?.doc === doc && transformTools.key(e)) ||
-        (tools.active === CROP_TOOL && cropTool.session?.doc === doc && cropTool.key(e))
+        // (Enter / Escape in a text field, e.g. a layer being renamed, are that field's.)
+        (!isTextInput(e.target) && transformTools.session?.doc === doc && transformTools.key(e)) ||
+        (!isTextInput(e.target) &&
+          tools.active === CROP_TOOL &&
+          cropTool.session?.doc === doc &&
+          cropTool.key(e))
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -802,6 +824,9 @@
     };
     window.addEventListener("keydown", keys, true);
     window.addEventListener("keyup", keys, true);
+    // The button released in another window (Alt+Tab during a drag) never arrives here:
+    // the drag ends when the window loses the focus, or it would go on without a button.
+    window.addEventListener("blur", onPointerUp);
 
     requestAnimationFrame(() => onfirstframe?.());
 
@@ -810,6 +835,7 @@
       offClosed();
       window.removeEventListener("keydown", keys, true);
       window.removeEventListener("keyup", keys, true);
+      window.removeEventListener("blur", onPointerUp);
       for (const images of gpu.values()) for (const img of images.values()) img.dispose();
       for (const mask of masks.values()) mask.dispose();
       floatTex?.image.dispose();
@@ -857,6 +883,7 @@
       onpointermove={onPointerMove}
       onpointerup={onPointerUp}
       onpointercancel={onPointerUp}
+      onlostpointercapture={onPointerUp}
       onpointerleave={() => {
         pointer.x = pointer.y = undefined;
         hover = undefined;

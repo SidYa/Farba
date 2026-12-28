@@ -335,6 +335,18 @@ fn startup_files() -> Vec<String> {
         .collect()
 }
 
+/// Files handed over by later starts of Farba, until the page takes them. Kept here (not
+/// only sent as an event) because the page may not be listening yet: Explorer starts one
+/// process per selected file, and the others arrive while the first is still loading.
+static PENDING_FILES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes the files of later starts (see `PENDING_FILES`); the page calls it on every
+/// `open-files` event and once after it started listening.
+#[tauri::command]
+fn pending_files() -> Vec<String> {
+    std::mem::take(&mut *PENDING_FILES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     STARTED.get_or_init(Instant::now);
@@ -355,7 +367,11 @@ pub fn run() {
             let _ = w.unminimize();
             let _ = w.set_focus();
         }
-        let _ = tauri::Emitter::emit(app, "open-files", files);
+        PENDING_FILES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(files);
+        let _ = tauri::Emitter::emit(app, "open-files", ());
     }));
     builder
         .plugin(tauri_plugin_dialog::init())
@@ -415,6 +431,7 @@ pub fn run() {
             open_donate,
             open_url,
             startup_files,
+            pending_files,
             startup_mark,
             #[cfg(not(windows))]
             shared::shared_header,

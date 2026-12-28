@@ -210,7 +210,10 @@ impl TextEngine {
         let text = &spec.text;
         let offsets = Offsets::new(text);
         let size = spec.size.max(1.0);
-        let metrics = Metrics::new(size, size * LINE_HEIGHT + spec.line_spacing);
+        // Never zero or negative: cosmic-text asserts on a zero line height (size 10 with
+        // line spacing -12 gave exactly 0 and closed the app).
+        let line_height = |size: f32| (size * LINE_HEIGHT + spec.line_spacing).max(1.0);
+        let metrics = Metrics::new(size, line_height(size));
         let mut buffer = Buffer::new(&mut self.fonts, metrics);
         let (box_w, box_h) = match spec.box_size {
             Some([w, h]) => (Some(w.max(1.0)), Some(h.max(1.0))),
@@ -256,7 +259,7 @@ impl TextEngine {
                 } else {
                     Style::Normal
                 })
-                .metrics(Metrics::new(fsize, fsize * LINE_HEIGHT + spec.line_spacing))
+                .metrics(Metrics::new(fsize, line_height(fsize)))
                 .metadata(i);
             if let Some([r, g, b, a]) = st.color {
                 attrs = attrs.color(Color::rgba(r, g, b, a));
@@ -287,15 +290,22 @@ impl TextEngine {
         buffer.shape_until_scroll(&mut self.fonts, false);
 
         // Paragraph start offsets (UTF-16), to make line-relative offsets global.
-        let mut para_starts = vec![0usize];
-        for (b, c) in text.char_indices() {
-            if c == '\n' {
-                para_starts.push(offsets.utf16(b + 1));
+        // Split as cosmic-text splits lines: at "\n", "\r\n", "\n\r" and a lone "\r".
+        let mut para_bytes = vec![0usize];
+        let bytes = text.as_bytes();
+        let mut b = 0;
+        while b < bytes.len() {
+            let ending = match (bytes[b], bytes.get(b + 1)) {
+                (b'\n', Some(b'\r')) | (b'\r', Some(b'\n')) => 2,
+                (b'\n' | b'\r', _) => 1,
+                _ => 0,
+            };
+            if ending > 0 {
+                para_bytes.push(b + ending);
             }
+            b += ending.max(1);
         }
-        let para_bytes: Vec<usize> = std::iter::once(0)
-            .chain(text.match_indices('\n').map(|(b, _)| b + 1))
-            .collect();
+        let para_starts: Vec<usize> = para_bytes.iter().map(|&b| offsets.utf16(b)).collect();
 
         // The size: the box, or what the text needs (at least one line, so an empty
         // layer still shows where the caret is).
@@ -358,7 +368,10 @@ impl TextEngine {
         // overflow the buffer size).
         let side = |v: f32| v.ceil().max(1.0).min(MAX_SIDE as f32) as u32;
         let width = side(box_w.unwrap_or(text_w + spec.indent));
-        let height = side(box_h.unwrap_or(text_h));
+        // And at most 2 GB of pixels in all (the sides alone would allow 4 GB).
+        let height = side(box_h.unwrap_or(text_h))
+            .min(((2usize << 30) / 4 / width as usize) as u32)
+            .max(1);
         let mut rgba = vec![0u8; width as usize * height as usize * 4];
 
         // Draw: glyphs (shifted by their fragment's baseline), then decorations.

@@ -123,9 +123,11 @@ impl PdfReader {
         white: bool,
     ) -> Result<Vec<u8>, String> {
         let png = self.render_png(index, width, height, white)?;
-        let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-            .map_err(|e| e.to_string())?
-            .into_rgba8();
+        // Without the `image` crate's default 512 MB limit (the caller checked the size).
+        let mut reader =
+            image::ImageReader::with_format(std::io::Cursor::new(&png), image::ImageFormat::Png);
+        reader.no_limits();
+        let img = reader.decode().map_err(|e| e.to_string())?.into_rgba8();
         if img.dimensions() != (width, height) {
             return Err("The page was rendered at a different size".into());
         }

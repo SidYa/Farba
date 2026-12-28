@@ -649,7 +649,9 @@ fn layer_info(c: &mut Cursor, end: usize, h: &Header) -> R<Vec<(Record, Option<P
                 return Err(format!("Unsupported layer size {w} x {ht}"));
             }
             total += w * ht * 4;
-            if total > MAX_BYTES {
+            // Also the channels while they are decoded: at 16 / 32 bits they are far
+            // larger than the RGBA8 result (colour, alpha and mask at once).
+            if total > MAX_BYTES || (nc + 2) * row_bytes(w, h.depth) * ht > 2 * MAX_BYTES {
                 return Err("The image is too large to open".into());
             }
         }
@@ -747,6 +749,10 @@ fn merged(c: &mut Cursor, h: &Header) -> R<Vec<u8>> {
     // Only the colour channels are decoded (alpha and spot channels are not used).
     let nc = colour_channels(h.mode).min(n);
     let rb = row_bytes(w, h.depth);
+    // The channels as stored (up to 4 bytes per sample), not only the RGBA8 result.
+    if nc * rb * ht > 2 * MAX_BYTES {
+        return Err("The image is too large to open".into());
+    }
     let rest = &c.d[c.p..];
     let mut chans: Vec<Vec<u8>> = Vec::with_capacity(nc);
     match comp {

@@ -13,7 +13,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use farba_core::transform::{Interpolation, resample};
 #[cfg(windows)]
@@ -76,6 +77,27 @@ pub type Result<T> = std::result::Result<T, String>;
 /// Raised by long operations when the user cancelled.
 pub const CANCELLED: &str = "cancelled";
 
+/// A download with no data for this long has stalled.
+const STALL: Duration = Duration::from_secs(60);
+
+/// How many downloads are running (see `delete_downloaded`).
+static DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+
+struct Downloading;
+
+impl Downloading {
+    fn start() -> Self {
+        DOWNLOADS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Downloading {
+    fn drop(&mut self) {
+        DOWNLOADS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct Cached {
     path: PathBuf,
     gpu: bool,
@@ -137,8 +159,14 @@ impl Ai {
         let Ok(dir) = fs::read_dir(&self.dir) else {
             return Ok(0);
         };
+        // A download in progress keeps its partial file (deleting it would only fail the
+        // download at its very end).
+        let downloading = DOWNLOADS.load(Ordering::SeqCst) > 0;
         let mut n = 0;
         for e in dir.flatten() {
+            if downloading && e.path().extension().is_some_and(|x| x == "part") {
+                continue;
+            }
             if e.path().is_file() {
                 fs::remove_file(e.path()).map_err(|e| e.to_string())?;
                 n += 1;
@@ -169,19 +197,36 @@ impl Ai {
                     .provider(ureq::tls::TlsProvider::NativeTls)
                     .build(),
             )
+            // A dead connection must not wait forever (the body has its own stall check
+            // below: ureq only has a limit for the whole body, not for one read).
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
             .build()
             .into();
+        let _downloading = Downloading::start();
         // Hugging Face's CDN sometimes answers 5xx for a moment: try again twice.
         let mut attempt = 0;
         let mut response = match loop {
             let r = agent.get(m.url).call();
             let transient = matches!(&r, Err(ureq::Error::StatusCode(500..=599)))
-                || matches!(&r, Err(ureq::Error::Io(_) | ureq::Error::ConnectionFailed));
+                || matches!(
+                    &r,
+                    Err(ureq::Error::Io(_)
+                        | ureq::Error::ConnectionFailed
+                        | ureq::Error::Timeout(_))
+                );
             if !transient || attempt == 2 || cancel.load(Ordering::Relaxed) {
                 break r;
             }
             attempt += 1;
-            std::thread::sleep(std::time::Duration::from_secs([2, 5][attempt - 1]));
+            // In short steps, so Cancel does not wait for the pause.
+            let until = Instant::now() + Duration::from_secs([2, 5][attempt - 1]);
+            while Instant::now() < until && !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
         } {
             Ok(r) => r,
             Err(ureq::Error::StatusCode(code @ 500..=599)) => {
@@ -209,23 +254,57 @@ impl Ai {
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        let mut reader = response.body_mut().as_reader();
+        // The body is read on its own thread: a read on a connection that went silent
+        // (Wi-Fi dropped, no reset) blocks for good, and Cancel must still work. When this
+        // function gives up, that thread ends at its next read or with the connection.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(4);
+        std::thread::spawn(move || {
+            let mut reader = response.body_mut().as_reader();
+            loop {
+                let mut buf = vec![0u8; 256 * 1024];
+                match reader.read(&mut buf) {
+                    Ok(n) => {
+                        buf.truncate(n);
+                        if tx.send(Ok(buf)).is_err() || n == 0 {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
         let mut file = fs::File::create(&part).map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; 256 * 1024];
         let mut done = 0u64;
+        let mut last_data = Instant::now();
         let result = (|| -> Result<()> {
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(CANCELLED.into());
                 }
-                let n = reader
-                    .read(&mut buf)
-                    .map_err(|e| format!("Download failed: {e}"))?;
-                if n == 0 {
+                let chunk = match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(Ok(chunk)) => chunk,
+                    Ok(Err(e)) => return Err(format!("Download failed: {e}")),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if last_data.elapsed() > STALL {
+                            return Err("Download failed: the connection stopped responding. \
+                                        Please try again."
+                                .into());
+                        }
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("Download failed: the connection was lost.".into());
+                    }
+                };
+                if chunk.is_empty() {
                     break;
                 }
-                file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-                done += n as u64;
+                last_data = Instant::now();
+                file.write_all(&chunk).map_err(|e| e.to_string())?;
+                done += chunk.len() as u64;
                 progress(done, total);
             }
             file.flush().map_err(|e| e.to_string())?;
@@ -285,6 +364,26 @@ impl Ai {
     /// and the device that computed it. `run` (see [`new_run`]) can stop it from another thread.
     #[allow(clippy::too_many_arguments)]
     pub fn mask(
+        &mut self,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        model_path: &Path,
+        gpu: bool,
+        cancel: &AtomicBool,
+        run: &RunOptions,
+    ) -> Result<(Vec<u8>, &'static str)> {
+        let r = self.run_mask(rgba, width, height, model_path, gpu, cancel, run);
+        // After a failure the session may be dead (e.g. the GPU device was lost): the next
+        // run creates a new one instead of failing the same way until a restart.
+        if r.as_ref().is_err_and(|e| e != CANCELLED) {
+            self.session = None;
+        }
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_mask(
         &mut self,
         rgba: &[u8],
         width: usize,

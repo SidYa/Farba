@@ -129,6 +129,8 @@ export async function scaleImage(
 ): Promise<boolean> {
   const core = doc.core;
   core.settle();
+  // Settling may have changed the layers (a text or transform session ended).
+  doc.sync();
   const layers = doc.layers.map((l) => ({ id: l.id, w: l.width, h: l.height }));
   const pixels = layers.reduce((n, l) => n + l.w * l.h, 0);
   if (!useNative(pixels)) return false;

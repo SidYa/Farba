@@ -18,6 +18,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use libloading::Library;
@@ -149,6 +150,12 @@ static LOADED: Mutex<Option<HashMap<String, Arc<Loaded>>>> = Mutex::new(None);
 static CHANGING: Mutex<()> = Mutex::new(());
 /// Pixels sent by the page for the next run: (width, height, straight RGBA8).
 static PIXELS: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
+/// Cancel was asked for the action in progress (from `addon_put_pixels` to the end of
+/// `addon_run`). The add-on has its own flag, but it may not be loaded yet when the user
+/// cancels, and it clears the flag when its run starts.
+static CANCEL_ASKED: AtomicBool = AtomicBool::new(false);
+/// What a cancelled run answers (the page shows no error for it).
+const CANCELLED: &str = "cancelled";
 
 fn root() -> Result<&'static Path, String> {
     ROOT.get()
@@ -236,7 +243,7 @@ fn list() -> Result<Vec<Installed>, String> {
     for e in entries.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
-        if !p.is_dir() || name.ends_with(".new") {
+        if !p.is_dir() || name.ends_with(".new") || name.ends_with(".tmp") {
             continue;
         }
         if let Ok(manifest) = read_manifest(&p) {
@@ -308,27 +315,42 @@ fn install(path: &str) -> Result<InstallResult, String> {
     } else {
         manifest.id.clone()
     });
-    let _ = fs::remove_dir_all(&target);
-    fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-    // Only plain files at the top level (no paths out of the folder).
-    for i in 0..zip.len() {
-        let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
-        if f.is_dir() {
-            continue;
-        }
-        let Some(name) = f
-            .enclosed_name()
-            .and_then(|p| p.file_name().map(|n| n.to_owned()))
-        else {
-            continue;
-        };
-        let mut out = fs::File::create(target.join(name)).map_err(|e| e.to_string())?;
-        std::io::copy(&mut f, &mut out).map_err(|e| e.to_string())?;
-    }
+    // Into a staging folder first: a broken package (or a failed write) never replaces a
+    // working add-on and never leaves a half-installed one.
+    let staging = dir.join(format!("{}.tmp", manifest.id));
+    let _ = fs::remove_dir_all(&staging);
     let library = manifest.native().0;
-    if !target.join(library).is_file() {
+    let extracted = (|| -> Result<(), String> {
+        fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+        // Only plain files at the top level (no paths out of the folder; a file in a
+        // subfolder must not replace a top-level one, e.g. the manifest checked above).
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
+            if f.is_dir() {
+                continue;
+            }
+            let Some(path) = f.enclosed_name() else {
+                continue;
+            };
+            let mut parts = path
+                .components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir));
+            let (Some(std::path::Component::Normal(name)), None) = (parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let mut out = fs::File::create(staging.join(name)).map_err(|e| e.to_string())?;
+            std::io::copy(&mut f, &mut out).map_err(|e| e.to_string())?;
+        }
+        if !staging.join(library).is_file() {
+            return Err(format!("The package has no {library}"));
+        }
         let _ = fs::remove_dir_all(&target);
-        return Err(format!("The package has no {library}"));
+        fs::rename(&staging, &target).map_err(|e| e.to_string())
+    })();
+    if let Err(e) = extracted {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
     }
     // A reinstall cancels a pending removal.
     let _ = fs::remove_file(dir.join(format!("{}.remove", manifest.id)));
@@ -528,6 +550,8 @@ pub async fn addon_put_pixels(
     width: u32,
     height: u32,
 ) -> Result<(), String> {
+    // A new action starts here.
+    CANCEL_ASKED.store(false, Ordering::SeqCst);
     blocking(move || {
         let rgba = shared::take(&window, buffer_id)?;
         if rgba.len() != width as usize * height as usize * 4 {
@@ -559,12 +583,23 @@ pub async fn addon_run(
         request["method"] = "run".into();
         request["width"] = w.into();
         request["height"] = h.into();
+        if CANCEL_ASKED.load(Ordering::SeqCst) {
+            return Err(CANCELLED.into());
+        }
         let progress = |json: &str| {
+            // A cancel that came before the add-on was loaded, or just before its run
+            // started, did not reach it: pass it on now.
+            if CANCEL_ASKED.load(Ordering::SeqCst) {
+                cancel_loaded(&addon);
+            }
             let mut v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
             v["addon"] = addon.clone().into();
             let _ = window.emit("addon-progress", v);
         };
         let (reply, data) = call(&addon, &request, &rgba, &progress)?;
+        if CANCEL_ASKED.load(Ordering::SeqCst) {
+            return Err(CANCELLED.into());
+        }
         let header = serde_json::json!({ "id": id, "reply": reply });
         shared::post(&window, data, header.to_string())
     })
@@ -574,8 +609,15 @@ pub async fn addon_run(
 /// Stops the add-on's run in progress.
 #[tauri::command]
 pub fn addon_cancel(id: String) -> Result<(), String> {
-    let Some(loaded) = loaded(&id) else {
-        return Ok(());
+    CANCEL_ASKED.store(true, Ordering::SeqCst);
+    cancel_loaded(&id);
+    Ok(())
+}
+
+/// Tells a loaded add-on to stop its run; nothing when it is not loaded.
+fn cancel_loaded(id: &str) {
+    let Some(loaded) = loaded(id) else {
+        return;
     };
     unsafe {
         if let Ok(cancel) = loaded
@@ -585,7 +627,6 @@ pub fn addon_cancel(id: String) -> Result<(), String> {
             cancel();
         }
     }
-    Ok(())
 }
 
 /// Opens a folder of an add-on (its data) in Explorer; only folders under the app data.

@@ -66,7 +66,8 @@ export async function invokeShared<H>(
   try {
     await invoke(cmd, { ...args, id });
   } catch (err) {
-    waiting.delete(id);
+    // A buffer that arrived before the command failed has no owner: release it.
+    if (!waiting.delete(id)) void received.then((r) => webview.releaseBuffer(r.buffer));
     throw err;
   }
   const { buffer, header } = await received;

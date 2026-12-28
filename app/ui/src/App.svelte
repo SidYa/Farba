@@ -51,10 +51,18 @@
     void loadCore();
     void addons.refresh();
     void reopenTabs()
+      .catch(() => {})
       .then(() => invoke<string[]>("startup_files"))
       .then(openPaths);
-    // Files from another start of Farba (single instance: opened here as tabs).
-    const unFiles = listen<string[]>("open-files", (e) => void openPaths(e.payload));
+    // Files from another start of Farba (single instance: opened here as tabs). The backend
+    // keeps them until they are taken, so those that arrived before this listener existed
+    // (several files opened at once in Explorer) are not lost.
+    const takePending = () =>
+      invoke<string[]>("pending_files")
+        .then(openPaths)
+        .catch(() => {});
+    const unFiles = listen("open-files", () => void takePending());
+    void unFiles.then(takePending);
 
     // Closing the window (title-bar button, Alt+F4, Quit) asks about unsaved changes.
     const win = getCurrentWindow();

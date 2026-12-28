@@ -316,6 +316,37 @@ fn sample(
 /// Renders a dense `sw` x `sh` buffer of `ch` channels through `m` (source pixels ->
 /// output pixels). Returns the covering rectangle of the result, or `None` when the
 /// transform is degenerate, goes behind the camera or is too large.
+/// Renders an image-sized selection (`w` x `h`, one byte per pixel) through `m`, linear.
+/// Only the selected part is rendered: the limits of [`render`] then apply to it and not to
+/// the whole image (enlarging a small selected part of a large image used to exceed them,
+/// and the selection was lost). `None`: nothing selected, or too large / degenerate.
+pub fn render_mask(dense: &[u8], w: usize, h: usize, m: &Matrix) -> Option<Rendered> {
+    if w == 0 || dense.len() < w * h {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for (y, row) in dense.chunks_exact(w).take(h).enumerate() {
+        let Some(first) = row.iter().position(|&v| v != 0) else {
+            continue;
+        };
+        let last = row.iter().rposition(|&v| v != 0).unwrap_or(first);
+        x0 = x0.min(first);
+        x1 = x1.max(last + 1);
+        y0 = y0.min(y);
+        y1 = y + 1;
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let mut part = Vec::with_capacity(cw * ch);
+    for y in y0..y1 {
+        part.extend_from_slice(&dense[y * w + x0..y * w + x1]);
+    }
+    let m = m.mul(&Matrix::translate(x0 as f64, y0 as f64));
+    render(&part, cw, ch, 1, &m, Interpolation::Linear)
+}
+
 pub fn render(
     src: &[u8],
     sw: usize,
