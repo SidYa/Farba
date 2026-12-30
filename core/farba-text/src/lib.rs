@@ -20,6 +20,8 @@ const LINE_HEIGHT: f32 = 1.2;
 
 /// Largest side of a rendered layer (as Farba's other layers).
 const MAX_SIDE: u32 = 32768;
+/// Glyph images kept between renders (bytes), see `trim_cache`.
+const GLYPH_CACHE: usize = 16 << 20;
 
 /// Style of a fragment; `None` = the layer's value.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -420,11 +422,29 @@ impl TextEngine {
             };
             cosmic_text::render_decoration(&mut deco, &run, default_color);
         }
+        self.trim_cache();
         Rendered {
             width,
             height,
             rgba,
             lines,
+        }
+    }
+}
+
+impl TextEngine {
+    /// Empties the glyph image cache once it is large. cosmic-text keeps every glyph at
+    /// every size for good, so dragging the size slider would add images without end.
+    fn trim_cache(&mut self) {
+        let bytes: usize = self
+            .cache
+            .image_cache
+            .values()
+            .flatten()
+            .map(|i| i.data.len())
+            .sum();
+        if bytes > GLYPH_CACHE {
+            self.cache = SwashCache::new();
         }
     }
 }
@@ -557,6 +577,24 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].0, 0..6);
         assert_eq!(p[1].1.bold, Some(true));
+    }
+
+    #[test]
+    fn glyph_cache_stays_small() {
+        let mut e = engine();
+        for size in (100..700).step_by(20) {
+            let mut s = spec("Hello world");
+            s.size = size as f32;
+            assert!(ink(&e.render(&s)) > 0);
+            let bytes: usize = e
+                .cache
+                .image_cache
+                .values()
+                .flatten()
+                .map(|i| i.data.len())
+                .sum();
+            assert!(bytes <= GLYPH_CACHE);
+        }
     }
 
     #[test]

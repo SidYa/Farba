@@ -55,10 +55,13 @@
   let overlayEl: HTMLCanvasElement;
   let overlay: CanvasRenderingContext2D;
   let renderer: Renderer;
-  /** GPU images per document, per layer id. */
+  /** GPU images per document, per layer id; the document drawn last is at the end. */
   const gpu = new Map<number, Map<number, GpuImage>>();
   /** Selection mask textures per document. */
   const masks = new Map<number, GpuImage>();
+  /** Documents that keep their textures: the one shown and the one before it, so switching
+   *  between two tabs stays instant. The others upload theirs again when shown. */
+  const GPU_DOCS = 2;
   let antsPhase = 0;
   let floatTex: { id: number; image: GpuImage } | undefined;
   let textInput: HTMLTextAreaElement;
@@ -92,6 +95,14 @@
 
   const FULL = 0xffffffff;
 
+  /** Frees the textures of a document (its pixels stay in the core). */
+  function dropGpu(id: number) {
+    for (const img of gpu.get(id)?.values() ?? []) img.dispose();
+    masks.get(id)?.dispose();
+    masks.delete(id);
+    gpu.delete(id);
+  }
+
   function tileSource(doc: Doc, layer: { id: number; width: number; height: number }): TileSource {
     return {
       tilesX: Math.ceil(layer.width / tile_size()),
@@ -105,8 +116,13 @@
    * changed, creates images for new or resized layers and drops those of deleted layers.
    */
   function syncGpu(doc: Doc): Map<number, GpuImage> {
-    let images = gpu.get(doc.id);
-    if (!images) gpu.set(doc.id, (images = new Map()));
+    const images = gpu.get(doc.id) ?? new Map<number, GpuImage>();
+    gpu.delete(doc.id);
+    gpu.set(doc.id, images);
+    for (const id of gpu.keys()) {
+      if (gpu.size <= GPU_DOCS) break;
+      dropGpu(id);
+    }
     const changes = doc.core.take_changes();
     const full = new Set<number>();
     for (let i = 0; i < changes.length;) {
@@ -776,10 +792,10 @@
     ro.observe(canvasEl);
 
     const offClosed = onDocumentClosed((doc) => {
-      for (const img of gpu.get(doc.id)?.values() ?? []) img.dispose();
-      masks.get(doc.id)?.dispose();
-      masks.delete(doc.id);
-      gpu.delete(doc.id);
+      dropGpu(doc.id);
+      // (No frame of another image follows when this was the last one.)
+      floatTex?.image.dispose();
+      floatTex = undefined;
       requestDraw();
     });
 

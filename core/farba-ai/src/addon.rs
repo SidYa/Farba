@@ -18,8 +18,9 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -48,6 +49,27 @@ pub type ProgressFn = extern "C" fn(ctx: *mut c_void, json: *const u8, len: usiz
 static AI: OnceLock<Mutex<Ai>> = OnceLock::new();
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static RUN: Mutex<Option<Arc<RunOptions>>> = Mutex::new(None);
+/// Number of runs started and finished; tells `release_when_idle` whether one came after it.
+static ACTIVITY: AtomicU64 = AtomicU64::new(0);
+
+/// How long the model stays loaded after a run. It holds ~8 GB (video memory on the GPU, RAM
+/// on the CPU), so it must not stay until Farba is closed; removing several backgrounds in a
+/// row still loads it only once.
+const KEEP_LOADED: Duration = Duration::from_secs(120);
+
+/// Unloads the model after `delay` unless another run started meanwhile. (The host never
+/// unloads this DLL, so the thread cannot outlive its code.)
+fn release_when_idle(delay: Duration) {
+    let seen = ACTIVITY.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        if let Ok(mut ai) = ai()
+            && ACTIVITY.load(Ordering::SeqCst) == seen
+        {
+            ai.release();
+        }
+    });
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn farba_addon_api() -> u32 {
@@ -248,8 +270,10 @@ fn run(
     };
     report("Finding the foreground…", -1.0);
     let run = new_run()?;
+    ACTIVITY.fetch_add(1, Ordering::SeqCst);
     *RUN.lock().map_err(|e| e.to_string())? = Some(run.clone());
     let r = ai()?.mask(rgba, w, h, &path, gpu, &CANCEL, &run);
+    release_when_idle(KEEP_LOADED);
     *RUN.lock().map_err(|e| e.to_string())? = None;
     let (mask, provider) = r?;
     let status = format!("Background removed using {provider}");

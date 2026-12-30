@@ -14,6 +14,9 @@ use farba_core::transform::Interpolation;
 use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::prelude::*;
 
+#[cfg(target_arch = "wasm32")]
+mod heap;
+
 #[wasm_bindgen]
 pub fn core_version() -> String {
     farba_core::VERSION.to_string()
@@ -37,20 +40,6 @@ pub fn matrix_from_points(from: &[f64], to: &[f64]) -> Option<Vec<f64>> {
         v.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect()
     };
     Matrix::from_points(&pts(from), &pts(to)).map(|m| m.0.to_vec())
-}
-
-/// Grows the WASM heap to at least `mb` megabytes ahead of time (touching every page), so
-/// the first image open does not pay for heap growth. Call when the app is idle.
-#[wasm_bindgen]
-pub fn warm_up_heap(mb: usize) {
-    let len = mb << 20;
-    let mut v: Vec<u8> = Vec::with_capacity(len);
-    let ptr = v.as_mut_ptr();
-    for offset in (0..len).step_by(4096) {
-        // SAFETY: `offset < len <= capacity`; volatile so the writes are not optimised out.
-        unsafe { ptr.add(offset).write_volatile(0) };
-    }
-    drop(v);
 }
 
 /// An adjustment or effect from its kind and parameters (missing parameters are 0).

@@ -1,7 +1,7 @@
 {
   "id": "ai-background-removal",
   "name": "AI Background Removal",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Removes the background of the current layer with BiRefNet models (downloaded on first use), on the GPU through DirectML (Windows) or on the CPU (Linux, macOS).",
   "author": "Sergii Sidko",
   "license": "GPL-3.0-only",

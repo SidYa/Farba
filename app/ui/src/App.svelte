@@ -19,7 +19,7 @@
   import { confirmQuit, openPaths, rememberTabs, reopenTabs } from "./lib/files";
   import { prefs } from "./lib/prefs.svelte";
   import { theme } from "./lib/theme.svelte";
-  import { loadCore, warm_up_heap } from "./lib/wasm/core";
+  import { loadCore } from "./lib/wasm/core";
   import { addons } from "./lib/addons.svelte";
   import { documents } from "./lib/documents.svelte";
 
@@ -38,9 +38,7 @@
     void getCurrentWindow()
       .show()
       .then(() => invoke("startup_mark", { stage: "first-frame" }));
-    // Pre-grow the WASM heap while idle so the first image open does not pay for it.
     const idle = window.requestIdleCallback ?? ((f: () => void) => setTimeout(f, 200));
-    idle(() => void loadCore().then(() => warm_up_heap(256)));
     // The text engine loads every system font on first use (about a second): do it now,
     // so the first font list or text layer does not wait for it.
     idle(() => void fontFamilies());

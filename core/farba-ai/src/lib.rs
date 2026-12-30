@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use farba_core::transform::{Interpolation, resample};
+use ort::ep::CPU;
 #[cfg(windows)]
 use ort::ep::DirectML;
 pub use ort::session::RunOptions;
@@ -498,6 +499,13 @@ fn cpu_session(path: &Path) -> Result<Session> {
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| e.to_string())?
         .with_intra_threads(threads)
+        .map_err(|e| e.to_string())?
+        // ONNX Runtime's memory arena and pattern keep every buffer of a run for the next
+        // one: 9 GB after the first run of the full model, 17.6 GB after the second. Without
+        // them 0.6 GB stays, the peak is 6.3 GB, and a run takes ~13% longer (same mask).
+        .with_memory_pattern(false)
+        .map_err(|e| e.to_string())?
+        .with_execution_providers([CPU::default().with_arena_allocator(false).build()])
         .map_err(|e| e.to_string())?
         .commit_from_file(path)
         .map_err(|e| format!("Could not load the model: {e}"))
